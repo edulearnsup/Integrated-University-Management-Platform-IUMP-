@@ -18,6 +18,9 @@ require_once __DIR__ . '/jwt_auth.php';
 
 function send_json(int $statusCode, array $payload): void
 {
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        @session_write_close();
+    }
     http_response_code($statusCode);
     echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
@@ -85,6 +88,9 @@ try {
     // =========================================================================
     if ($action === 'admin') {
         $jwtAuth = samad_require_api_jwt($pdo, ['manager'], 'dorm:graph:view_all');
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
 
         $floorFilter = trim($_GET['floor'] ?? 'all');
         if ($floorFilter === '') {
@@ -444,6 +450,9 @@ try {
     // =========================================================================
     if ($action === 'room_detail') {
         $jwtAuth = samad_require_api_jwt($pdo, ['manager', 'student']);
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
         $isManagerJwt = ($jwtAuth['role'] === 'manager');
         $hasStudentRoomOrGraph = samad_has_permission($jwtAuth, 'dorm:room:view_self') || samad_has_permission($jwtAuth, 'dorm:graph:view_self');
         if (($isManagerJwt && !samad_has_permission($jwtAuth, 'dorm:graph:view_all')) || (!$isManagerJwt && !$hasStudentRoomOrGraph)) {
@@ -559,6 +568,9 @@ try {
     // =========================================================================
     if ($action === 'student_detail') {
         $jwtAuth = samad_require_api_jwt($pdo, ['manager', 'student']);
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
         $isManagerJwt = ($jwtAuth['role'] === 'manager');
         $hasStudentRoomOrGraph = samad_has_permission($jwtAuth, 'dorm:room:view_self') || samad_has_permission($jwtAuth, 'dorm:graph:view_self');
         if (($isManagerJwt && !samad_has_permission($jwtAuth, 'dorm:graph:view_all')) || (!$isManagerJwt && !$hasStudentRoomOrGraph)) {
@@ -645,6 +657,9 @@ try {
     // 4. STUDENT SELF + ROOMMATES GRAPH (?action=me)
     // =========================================================================
     $jwtAuth = samad_require_api_jwt($pdo, ['student'], 'dorm:graph:view_self');
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        @session_write_close();
+    }
     $currentStudentId = (string)$jwtAuth['sub'];
 
     // جلوگیری از جعل هویت از طریق پارامتر URL

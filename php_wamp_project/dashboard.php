@@ -303,12 +303,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_book_gym_slot'
                 throw new Exception('سانس ورزشی مورد نظر یافت نشد.');
             }
 
-            if ($slot['is_blocked']) {
-                throw new Exception('این سانس ورزشی مسدود و غیرفعال است (تایم ناهار/نظافت).');
+            $todayYmdNow = date('Y-m-d');
+            $nowHisTime = date('H:i:s');
+            if ($slot['slot_date_gregorian'] < $todayYmdNow || ($slot['slot_date_gregorian'] === $todayYmdNow && $slot['end_time'] <= $nowHisTime)) {
+                throw new Exception('مهلت زمانی این سانس به پایان رسیده و امکان رزرو آن وجود ندارد.');
+            }
+
+            // بررسی فعال بودن سالن ورزشی و واکشی تعرفه مصوب
+            $servStmt = $pdo->prepare("SELECT * FROM `welfare_services` WHERE `id` = ? LIMIT 1");
+            $servStmt->execute([$slot['service_id']]);
+            $servRow = $servStmt->fetch();
+            if (!$servRow) {
+                throw new Exception('سرویس ورزشی مرتبط با این سانس یافت نشد.');
+            }
+            if (empty($servRow['is_active'])) {
+                throw new Exception('در حال حاضر سالن ورزشی توسط مدیریت غیرفعال است و امکان رزرو سانس جدید وجود ندارد.');
+            }
+
+            if (!empty($slot['is_blocked'])) {
+                throw new Exception('این سانس ورزشی مسدود و غیرفعال است (تایم ناهار/تعطیلات).');
             }
 
             // بررسی رزرو تیم‌های ورزشی
-            if (!empty($slot['is_team_reserved']) && !empty($slot['reserved_team_name'])) {
+            $isTeamSlot = !empty($slot['is_team_reserved']) && !empty($slot['reserved_team_name']);
+            if ($isTeamSlot) {
                 // بررسی تیم‌های ورزشی دانشجو
                 $stmtChkTeam = $pdo->prepare("SELECT COUNT(*) FROM `student_sports_teams` WHERE `student_id` = ? AND `team_name` = ?");
                 $stmtChkTeam->execute([$student_id, $slot['reserved_team_name']]);
@@ -355,17 +373,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_book_gym_slot'
             ");
             $stmtWeekly->execute([$student_id, $weekStart, $weekEnd]);
             $weeklyHours = (int)$stmtWeekly->fetchColumn();
-            $slotHours = (int)$slot['duration_hours'];
+            $slotHours = max(1, (int)$slot['duration_hours']);
 
             if ($weeklyHours + $slotHours > 8) {
                 throw new Exception("طبق قوانین، سقف مجاز استفاده از سالن بدنسازی در هفته حداکثر ۸ ساعت می‌باشد (مجموع ثبت‌شده شما: {$weeklyHours} ساعت).");
             }
 
-            // واکشی تعرفه مصوب سالن
-            $servStmt = $pdo->prepare("SELECT hourly_rate_rials FROM `welfare_services` WHERE `id` = ?");
-            $servStmt->execute([$slot['service_id']]);
-            $hourlyRate = (int)$servStmt->fetchColumn();
-            if ($hourlyRate <= 0) $hourlyRate = 50000;
+            $hourlyRate = max(0, (int)$servRow['hourly_rate_rials']);
             $cost = $hourlyRate * $slotHours;
 
             // بررسی موجودی کیف پول الکترونیک با قفل ردیف دانشجو
@@ -377,9 +391,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_book_gym_slot'
                 throw new Exception('موجودی کیف پول شما کافی نیست! هزینه این سانس ' . number_format($cost) . ' ریال می‌باشد. لطفاً ابتدا از بخش کیف پول حساب خود را شارژ نمایید.');
             }
 
-            // کسر مبلغ از کیف پول دانشجو
-            $stmtDecW = $pdo->prepare("UPDATE `students` SET `wallet_balance` = `wallet_balance` - ? WHERE `student_id` = ?");
-            $stmtDecW->execute([$cost, $student_id]);
+            if ($cost > 0) {
+                // کسر مبلغ از کیف پول دانشجو
+                $stmtDecW = $pdo->prepare("UPDATE `students` SET `wallet_balance` = `wallet_balance` - ? WHERE `student_id` = ?");
+                $stmtDecW->execute([$cost, $student_id]);
+            }
 
             // افزایش ظرفیت رزرو شده سانس
             $stmtIncSlot = $pdo->prepare("UPDATE `welfare_service_slots` SET `booked_count` = `booked_count` + 1 WHERE `id` = ?");
@@ -395,9 +411,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_book_gym_slot'
             // درج رزرو قطعی در جدول رفاهی با فیلدهای استاندارد
             $stmtInsB = $pdo->prepare("
                 INSERT INTO `welfare_bookings` 
-                    (`booking_token`, `tracking_code`, `service_id`, `slot_id`, `student_id`, `student_name`, `slot_date_jalali`, `start_time`, `end_time`, `duration_hours`, `amount_paid_rials`, `status`, `refund_status`, `created_at`)
+                    (`booking_token`, `tracking_code`, `service_id`, `slot_id`, `student_id`, `student_name`, `slot_date_jalali`, `start_time`, `end_time`, `duration_hours`, `amount_paid_rials`, `is_team_booking`, `status`, `refund_status`, `created_at`)
                 VALUES 
-                    (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'none', NOW())
+                    (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'none', NOW())
             ");
             $stmtInsB->execute([
                 $secureToken,
@@ -410,7 +426,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_book_gym_slot'
                 $slot['start_time'],
                 $slot['end_time'],
                 $slotHours,
-                $cost
+                $cost,
+                $isTeamSlot ? 1 : 0
             ]);
 
             $pdo->commit();
@@ -470,6 +487,22 @@ try {
     $sportsTeams = [];
 }
 
+// واکشی دروس ترم و مقطع انتخابی دانشجو
+$myTermCourses = [];
+if (!empty($student['academic_term_id']) && !empty($student['degree_level'])) {
+    try {
+        $stmtMyCourses = $pdo->prepare("
+            SELECT * FROM `academic_term_courses`
+            WHERE `term_id` = ? AND `degree_level` = ?
+            ORDER BY `id` ASC
+        ");
+        $stmtMyCourses->execute([(int)$student['academic_term_id'], (string)$student['degree_level']]);
+        $myTermCourses = $stmtMyCourses->fetchAll(PDO::FETCH_ASSOC);
+    } catch (\Throwable $e) {
+        $myTermCourses = [];
+    }
+}
+
 // واکشی فراخوان‌ها و اطلاعیه‌های هدفمند صادرشده توسط مدیر
 $allCalls = [];
 try {
@@ -481,8 +514,12 @@ try {
     $allCalls = [];
 }
 
-// فیلتر هوشمند اطلاعیه‌ها برای این دانشجو
+// فیلتر هوشمند اطلاعیه‌ها برای این دانشجو (فقط نوع فراخوان)
 $myTargetedCalls = array_filter($allCalls, function($call) use ($festivalKeys, $sportsTeams) {
+    $entryType = trim((string)($call['entry_type'] ?? 'call'));
+    if ($entryType !== '' && $entryType !== 'call') {
+        return false;
+    }
     $cat = $call['target_category'];
     if ($cat === 'all') return true;
     if ($cat === 'sports') {
@@ -579,9 +616,15 @@ try {
 // =============================================================
 $welfareGym = null;
 try {
-    $stmtGym = $pdo->query("SELECT * FROM `welfare_services` WHERE `category` = 'gym' OR `id` = 1 LIMIT 1");
+    $stmtGym = $pdo->query("SELECT * FROM `welfare_services` WHERE `category` = 'gym' ORDER BY `id` ASC LIMIT 1");
     if ($stmtGym) {
         $welfareGym = $stmtGym->fetch();
+    }
+    if (!$welfareGym) {
+        $stmtGymFallback = $pdo->query("SELECT * FROM `welfare_services` ORDER BY `id` ASC LIMIT 1");
+        if ($stmtGymFallback) {
+            $welfareGym = $stmtGymFallback->fetch();
+        }
     }
 } catch (Exception $e) {
     $welfareGym = null;
@@ -621,14 +664,27 @@ if ($welfareGym) {
 // واکشی سوابق رزروهای دانشجو با فیلدهای هماهنگ
 $myGymBookings = [];
 $myBookedSlotIds = [];
+$myBookingsCountByDate = [];
+$myWeeklyHoursByWeekStart = [];
 try {
     $stmtB = $pdo->prepare("
-        SELECT b.*, s.slot_date_jalali, s.slot_date_gregorian, s.day_name_fa, s.start_time, s.end_time, s.duration_hours, s.is_team_reserved, s.reserved_team_name, w.title AS gym_title, w.location AS location_name, w.hourly_rate_rials
+        SELECT b.*,
+               COALESCE(s.slot_date_jalali, b.slot_date_jalali) AS slot_date_jalali,
+               s.slot_date_gregorian,
+               s.day_name_fa,
+               COALESCE(s.start_time, b.start_time) AS start_time,
+               COALESCE(s.end_time, b.end_time) AS end_time,
+               COALESCE(s.duration_hours, b.duration_hours) AS duration_hours,
+               s.is_team_reserved,
+               s.reserved_team_name,
+               w.title AS gym_title,
+               w.location AS location_name,
+               w.hourly_rate_rials
         FROM `welfare_bookings` b
-        JOIN `welfare_service_slots` s ON b.slot_id = s.id
-        JOIN `welfare_services` w ON b.service_id = w.id
+        LEFT JOIN `welfare_service_slots` s ON b.slot_id = s.id
+        LEFT JOIN `welfare_services` w ON b.service_id = w.id
         WHERE b.student_id = ?
-        ORDER BY s.slot_date_gregorian DESC, s.start_time DESC
+        ORDER BY COALESCE(s.slot_date_gregorian, DATE(b.created_at)) DESC, COALESCE(s.start_time, b.start_time) DESC, b.id DESC
     ");
     $stmtB->execute([$student_id]);
     $myGymBookings = $stmtB->fetchAll();
@@ -636,46 +692,35 @@ try {
     foreach ($myGymBookings as $bk) {
         if ($bk['status'] === 'confirmed') {
             $myBookedSlotIds[] = (int)$bk['slot_id'];
+            $bkGDate = $bk['slot_date_gregorian'] ?? null;
+            if (!empty($bkGDate)) {
+                $myBookingsCountByDate[$bkGDate] = ($myBookingsCountByDate[$bkGDate] ?? 0) + 1;
+                $bkTs = strtotime($bkGDate);
+                $bkWDay = date('w', $bkTs);
+                $bkDiffSat = ($bkWDay + 1) % 7;
+                $bkWeekStart = date('Y-m-d', strtotime("-{$bkDiffSat} days", $bkTs));
+                $myWeeklyHoursByWeekStart[$bkWeekStart] = ($myWeeklyHoursByWeekStart[$bkWeekStart] ?? 0) + max(1, (int)($bk['duration_hours'] ?? 2));
+            }
         }
     }
 } catch (Exception $e) {
     $myGymBookings = [];
     $myBookedSlotIds = [];
+    $myBookingsCountByDate = [];
+    $myWeeklyHoursByWeekStart = [];
 }
 
-// محاسبه ساعت استفاده شده دانشجو در هفته جاری (شنبه تا جمعه)
+// محاسبه ساعت استفاده شده دانشجو در هفته جاری (شنبه تا جمعه) و رزروهای امروز
+$todayYmd = date('Y-m-d');
+$nowHis = date('H:i:s');
 $todayTs = strtotime('today');
 $wDayNow = date('w', $todayTs);
 $diffSat = ($wDayNow + 1) % 7;
 $currWeekStart = date('Y-m-d', strtotime("-{$diffSat} days", $todayTs));
 $currWeekEnd = date('Y-m-d', strtotime("+6 days", strtotime($currWeekStart)));
 
-$myWeeklyUsedHours = 0;
-try {
-    $stmtWeekH = $pdo->prepare("
-        SELECT COALESCE(SUM(s.duration_hours), 0)
-        FROM `welfare_bookings` b
-        JOIN `welfare_service_slots` s ON b.slot_id = s.id
-        WHERE b.student_id = ? AND s.slot_date_gregorian BETWEEN ? AND ? AND b.status = 'confirmed'
-    ");
-    $stmtWeekH->execute([$student_id, $currWeekStart, $currWeekEnd]);
-    $myWeeklyUsedHours = (int)$stmtWeekH->fetchColumn();
-} catch (Exception $e) {
-    $myWeeklyUsedHours = 0;
-}
-
-// محاسبه تعداد رزروهای امروز دانشجو
-$myTodayBookingsCount = 0;
-try {
-    $stmtTodayC = $pdo->prepare("
-        SELECT COUNT(*)
-        FROM `welfare_bookings` b
-        JOIN `welfare_service_slots` s ON b.slot_id = s.id
-        WHERE b.student_id = ? AND s.slot_date_gregorian = CURDATE() AND b.status = 'confirmed'
-    ");
-    $stmtTodayC->execute([$student_id]);
-    $myTodayBookingsCount = (int)$stmtTodayC->fetchColumn();
-} catch (Exception $e) {}
+$myWeeklyUsedHours = (int)($myWeeklyHoursByWeekStart[$currWeekStart] ?? 0);
+$myTodayBookingsCount = (int)($myBookingsCountByDate[$todayYmd] ?? 0);
 
 // واکشی سهمیه و محدودیت‌های فعلی تمام اکشن‌های دانشجو برای نمایش در پنل
 $studentQuotas = samad_get_all_student_action_quotas($pdo, $student_id);
@@ -876,6 +921,9 @@ $qFmt = static function (array $quotas, string $key): string {
                         <span>شماره دانشجویی: <strong class="text-slate-800"><?= htmlspecialchars($student['student_id']) ?></strong></span>
                         <span>کد ملی: <strong class="text-slate-800"><?= htmlspecialchars($student['national_id']) ?></strong></span>
                         <span class="font-sans">رشته: <strong class="text-slate-800"><?= htmlspecialchars($student['field_of_study']) ?></strong></span>
+                        <?php if (!empty($student['academic_term_title'])): ?>
+                            <span class="font-sans">فصل تحصیلی: <strong class="text-teal-700"><?= htmlspecialchars($student['academic_term_title']) ?><?= !empty($student['degree_level']) ? ' (' . htmlspecialchars($student['degree_level']) . ')' : '' ?></strong></span>
+                        <?php endif; ?>
                         <span>تلفن: <strong class="text-slate-800"><?= htmlspecialchars($student['mobile']) ?></strong></span>
                     </div>
                 </div>
@@ -1003,8 +1051,8 @@ $qFmt = static function (array $quotas, string $key): string {
                         </div>
 
                         <div class="text-left font-mono text-[10px] text-teal-400">
-                            <span class="block font-sans text-slate-400 text-[9px]">سال تحصیلی:</span>
-                            <strong>۱۴۰۳ - ۱۴۰۴</strong>
+                            <span class="block font-sans text-slate-400 text-[9px]"><?= !empty($student['academic_term_title']) ? 'ترم ورودی:' : 'سال تحصیلی:' ?></span>
+                            <strong><?= !empty($student['academic_term_title']) ? htmlspecialchars($student['academic_term_title']) : '۱۴۰۴ - ۱۴۰۵' ?></strong>
                         </div>
                     </div>
 
@@ -1083,6 +1131,51 @@ $qFmt = static function (array $quotas, string $key): string {
                         این کارت معرف هویت دانشگاهی شما در پردیس پسران دانشگاه ملی مهارت نیشابور می‌باشد و برای ورود به خوابگاه صمد، کارگاه‌های فنی و تردد در پردیس الزامی است.
                     </p>
                 </div>
+
+                <?php if (!empty($student['academic_term_title'])): ?>
+                <div class="bg-white p-5 rounded-2xl border border-slate-200 space-y-3 no-print">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                        <div>
+                            <h4 class="text-xs font-extrabold text-slate-900">📚 دروس ارائه‌شده ترم تحصیلی شما</h4>
+                            <p class="text-[11px] text-slate-500 mt-0.5">
+                                <?= htmlspecialchars($student['academic_term_title']) ?>
+                                <?php if (!empty($student['academic_term_code'])): ?>
+                                    · کد ترم: <span class="font-mono font-bold"><?= htmlspecialchars($student['academic_term_code']) ?></span>
+                                <?php endif; ?>
+                                <?php if (!empty($student['degree_level'])): ?>
+                                    · مقطع <span class="font-bold text-indigo-700"><?= htmlspecialchars($student['degree_level']) ?></span>
+                                <?php endif; ?>
+                            </p>
+                        </div>
+                        <span class="px-2.5 py-1 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-bold font-mono">
+                            <?= count($myTermCourses) ?> درس
+                        </span>
+                    </div>
+                    <?php if (empty($myTermCourses)): ?>
+                        <p class="text-xs text-slate-400">درسی برای این ترم و مقطع هنوز توسط مدیر ثبت نشده است.</p>
+                    <?php else: ?>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                            <?php foreach ($myTermCourses as $mtc): ?>
+                                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs">
+                                    <div class="min-w-0">
+                                        <div class="font-bold text-slate-800 truncate"><?= htmlspecialchars($mtc['course_name']) ?></div>
+                                        <div class="text-[10px] text-slate-500 mt-0.5">
+                                            <?= intval($mtc['unit_count']) ?> واحد
+                                            <?php if (!empty($mtc['course_code'])): ?>
+                                                · کد: <span class="font-mono"><?= htmlspecialchars($mtc['course_code']) ?></span>
+                                            <?php endif; ?>
+                                            <?php if (!empty($mtc['field_of_study'])): ?>
+                                                · <?= htmlspecialchars($mtc['field_of_study']) ?>
+                                            <?php endif; ?>
+                                        </div>
+                                    </div>
+                                    <span class="px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold shrink-0"><?= htmlspecialchars($mtc['degree_level']) ?></span>
+                                </div>
+                            <?php endforeach; ?>
+                        </div>
+                    <?php endif; ?>
+                </div>
+                <?php endif; ?>
             </div>
         </div>
         <?php endif; ?>
@@ -1613,10 +1706,16 @@ $qFmt = static function (array $quotas, string $key): string {
                 <div class="absolute -left-10 -bottom-10 opacity-10 text-9xl select-none pointer-events-none">🏋️</div>
                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-indigo-500/20 pb-4 relative z-10">
                     <div>
-                        <div class="flex items-center gap-2 mb-1">
-                            <span class="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
-                                سامانه خدمات رفاهی دانشجویان صمد ✓
-                            </span>
+                        <div class="flex items-center gap-2 mb-1 flex-wrap">
+                            <?php if ($welfareGym && !empty($welfareGym['is_active'])): ?>
+                                <span class="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
+                                    سامانه خدمات رفاهی دانشجویان صمد ✓
+                                </span>
+                            <?php else: ?>
+                                <span class="px-2.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[10px] font-bold">
+                                    ⚠️ سالن موقتاً غیرفعال / در حال تعمیرات
+                                </span>
+                            <?php endif; ?>
                             <span class="px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[10px] font-bold">
                                 نرخ مصوب هر ساعت: <?= number_format($welfareGym['hourly_rate_rials'] ?? 50000) ?> ریال
                             </span>
@@ -1626,7 +1725,7 @@ $qFmt = static function (array $quotas, string $key): string {
                             <span><?= htmlspecialchars($welfareGym['title'] ?? 'سالن بدنسازی و پرورش اندام پردیس') ?></span>
                         </h2>
                         <p class="text-xs text-slate-300 mt-1 max-w-2xl leading-relaxed">
-                            📍 <?= htmlspecialchars($welfareGym['location_name'] ?? 'مجموعه ورزشی شهید همت پردیس') ?> | 
+                            📍 <?= htmlspecialchars($welfareGym['location'] ?? $welfareGym['location_name'] ?? 'زیرزمین خوابگاه مرکزی صمد') ?> | 
                             سانس‌های استاندارد ۲ ساعته از ۸ صبح تا ۱۰ شب (بجز ۱۲ الی ۱۴ نماز و ناهار) | مجهز به توکن امنیتی ضدجعل
                         </p>
                     </div>
@@ -1666,7 +1765,7 @@ $qFmt = static function (array $quotas, string $key): string {
                                     سهمیه: <?= htmlspecialchars($qFmt($studentQuotas, 'welfare:wallet_charge')) ?>
                                 </span>
                             </div>
-                            <form method="POST" class="grid grid-cols-2 gap-1.5">
+                            <form method="POST" action="?tab=welfare" class="grid grid-cols-2 gap-1.5">
                                 <input type="hidden" name="action_charge_wallet" value="1">
                                 <button type="submit" name="charge_amount" value="50000" class="px-2 py-1.5 bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white rounded-lg text-[10px] font-bold transition-all cursor-pointer text-center">
                                     + ۵۰,۰۰۰ ریال
@@ -1760,14 +1859,21 @@ $qFmt = static function (array $quotas, string $key): string {
                         <div class="flex items-center gap-1.5 overflow-x-auto pb-1 max-w-full">
                             <?php $isFirstDate = true; ?>
                             <?php foreach ($gymSlotsByDate as $jDate => $dayGroup): ?>
-                                <button type="button" onclick="selectGymDateFilter('<?= $jDate ?>', this)" class="gym-date-tab-btn px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 <?= $isFirstDate ? 'bg-indigo-600 text-white shadow-xs' : 'bg-slate-100 hover:bg-slate-200 text-slate-700' ?>">
-                                    <?= htmlspecialchars($dayGroup['day_fa']) ?> (<?= substr($jDate, 5) ?>)
+                                <button type="button" onclick="selectGymDateFilter('<?= htmlspecialchars($jDate, ENT_QUOTES) ?>', this)" class="gym-date-tab-btn px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shrink-0 <?= $isFirstDate ? 'bg-indigo-600 text-white shadow-xs' : 'bg-slate-100 hover:bg-slate-200 text-slate-700' ?>">
+                                    <?= htmlspecialchars($dayGroup['day_fa']) ?> (<?= htmlspecialchars(substr($jDate, 5)) ?>)
                                 </button>
                                 <?php $isFirstDate = false; ?>
                             <?php endforeach; ?>
                         </div>
                     <?php endif; ?>
                 </div>
+
+                <?php if (!$welfareGym || empty($welfareGym['is_active'])): ?>
+                    <div class="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center gap-2">
+                        <span>⛔</span>
+                        <span>سالن بدنسازی در حال حاضر توسط مدیریت غیرفعال شده است (تعمیرات یا تعطیلی موقت) و امکان ثبت رزرو جدید وجود ندارد.</span>
+                    </div>
+                <?php endif; ?>
 
                 <?php if (empty($gymSlots)): ?>
                     <div class="p-8 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-300 text-xs text-slate-500">
@@ -1777,7 +1883,7 @@ $qFmt = static function (array $quotas, string $key): string {
                     <!-- کانتینر سانس‌ها برای روزهای مختلف -->
                     <?php $dateIndex = 0; ?>
                     <?php foreach ($gymSlotsByDate as $jDate => $dayGroup): ?>
-                        <div id="gym-date-group-<?= str_replace('/', '-', $jDate) ?>" class="gym-date-group space-y-4 <?= $dateIndex === 0 ? '' : 'hidden' ?>">
+                        <div id="gym-date-group-<?= htmlspecialchars(str_replace('/', '-', $jDate)) ?>" class="gym-date-group space-y-4 <?= $dateIndex === 0 ? '' : 'hidden' ?>">
                             <div class="flex items-center justify-between bg-slate-50 px-4 py-2.5 rounded-xl border border-slate-200 text-xs">
                                 <div class="flex items-center gap-2">
                                     <span class="font-bold text-slate-900">برنامه سانس‌های <?= htmlspecialchars($dayGroup['day_fa']) ?></span>
@@ -1789,6 +1895,8 @@ $qFmt = static function (array $quotas, string $key): string {
                             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
                                 <?php foreach ($dayGroup['slots'] as $slot): ?>
                                     <?php 
+                                        $isGymInactive = !$welfareGym || empty($welfareGym['is_active']);
+                                        $isPastSlot = ($slot['slot_date_gregorian'] < $todayYmd) || ($slot['slot_date_gregorian'] === $todayYmd && $slot['end_time'] <= $nowHis);
                                         $isBlocked = (bool)$slot['is_blocked'];
                                         $hasTeam = !empty($slot['is_team_reserved']) && !empty($slot['reserved_team_name']);
                                         $teamName = $slot['reserved_team_name'] ?? '';
@@ -1796,16 +1904,29 @@ $qFmt = static function (array $quotas, string $key): string {
                                         $isBookedByMe = in_array((int)$slot['id'], $myBookedSlotIds);
                                         $isFull = $slot['booked_count'] >= $slot['total_capacity'];
                                         $freeCap = max(0, $slot['total_capacity'] - $slot['booked_count']);
-                                        $slotCost = (int)($welfareGym['hourly_rate_rials'] ?? 50000) * (int)$slot['duration_hours'];
-                                        $canAfford = ($student['wallet_balance'] ?? 0) >= $slotCost;
-                                        $canBookToday = $myTodayBookingsCount < 2;
-                                        $canBookWeek = ($myWeeklyUsedHours + (int)$slot['duration_hours']) <= 8;
+                                        $slotHoursVal = max(1, (int)$slot['duration_hours']);
+                                        $slotRateVal = isset($welfareGym['hourly_rate_rials']) ? (int)$welfareGym['hourly_rate_rials'] : 50000;
+                                        $slotCost = max(0, $slotRateVal) * $slotHoursVal;
+                                        $studentWallet = (int)($student['wallet_balance'] ?? 0);
+                                        $canAfford = $studentWallet >= $slotCost;
+
+                                        // محاسبه دقیق سهمیه روزانه برای تاریخ همین سانس و سهمیه هفتگی برای هفته همین سانس
+                                        $slotDayCount = (int)($myBookingsCountByDate[$slot['slot_date_gregorian']] ?? 0);
+                                        $slotTsItem = strtotime($slot['slot_date_gregorian']);
+                                        $slotWDayItem = date('w', $slotTsItem);
+                                        $slotDiffSatItem = ($slotWDayItem + 1) % 7;
+                                        $slotWeekStartItem = date('Y-m-d', strtotime("-{$slotDiffSatItem} days", $slotTsItem));
+                                        $slotWeekHoursUsed = (int)($myWeeklyHoursByWeekStart[$slotWeekStartItem] ?? 0);
+
+                                        $canBookThisDay = $slotDayCount < 2;
+                                        $canBookThisWeek = ($slotWeekHoursUsed + $slotHoursVal) <= 8;
                                     ?>
                                     <div class="rounded-2xl border p-4 flex flex-col justify-between transition-all <?= 
                                         $isBookedByMe ? 'bg-emerald-50/70 border-emerald-300 shadow-xs' :
+                                        ($isPastSlot ? 'bg-slate-100/70 border-slate-200 opacity-65' :
                                         ($isBlocked ? 'bg-slate-100/80 border-slate-200 opacity-70' :
                                         ($hasTeam ? ($isMyTeam ? 'bg-amber-50/80 border-amber-300' : 'bg-slate-50 border-slate-300 opacity-75') :
-                                        ($isFull ? 'bg-rose-50/50 border-rose-200' : 'bg-white border-slate-200 hover:border-indigo-400 hover:shadow-md')))
+                                        ($isFull ? 'bg-rose-50/50 border-rose-200' : 'bg-white border-slate-200 hover:border-indigo-400 hover:shadow-md'))))
                                     ?>">
                                         <div class="space-y-2.5">
                                             <!-- ساعت سانس و برچسب وضعیت -->
@@ -1814,7 +1935,7 @@ $qFmt = static function (array $quotas, string $key): string {
                                                     <span>⏰</span>
                                                     <span><?= substr($slot['start_time'], 0, 5) ?> الی <?= substr($slot['end_time'], 0, 5) ?></span>
                                                 </div>
-                                                <span class="text-[10px] text-slate-500 font-bold"><?= $slot['duration_hours'] ?> ساعت</span>
+                                                <span class="text-[10px] text-slate-500 font-bold"><?= $slotHoursVal ?> ساعت</span>
                                             </div>
 
                                             <!-- وضعیت سانس -->
@@ -1824,10 +1945,15 @@ $qFmt = static function (array $quotas, string $key): string {
                                                         <span>✓ رزرو شده توسط شما</span>
                                                         <span class="text-[10px] font-mono">بلیت فعال</span>
                                                     </div>
+                                                <?php elseif ($isPastSlot): ?>
+                                                    <div class="p-2 rounded-xl bg-slate-200 text-slate-600 text-xs font-bold flex items-center gap-1.5">
+                                                        <span>⌛</span>
+                                                        <span>زمان سانس به پایان رسیده</span>
+                                                    </div>
                                                 <?php elseif ($isBlocked): ?>
                                                     <div class="p-2 rounded-xl bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5">
                                                         <span>🍽️</span>
-                                                        <span>سلف، نماز و نظافت (تعطیل)</span>
+                                                        <span><?= htmlspecialchars($slot['block_reason'] ?: 'سلف، نماز و نظافت (تعطیل)') ?></span>
                                                     </div>
                                                 <?php elseif ($hasTeam): ?>
                                                     <div class="p-2 rounded-xl <?= $isMyTeam ? 'bg-amber-100 text-amber-900' : 'bg-slate-200 text-slate-700' ?> text-xs font-bold space-y-1">
@@ -1861,7 +1987,7 @@ $qFmt = static function (array $quotas, string $key): string {
                                             <!-- قیمت و جزئیات هزینه -->
                                             <div class="pt-1 text-xs flex items-center justify-between text-slate-600">
                                                 <span>هزینه سانس:</span>
-                                                <strong class="font-mono text-slate-900"><?= number_format($slotCost) ?> ریال</strong>
+                                                <strong class="font-mono text-slate-900"><?= $slotCost === 0 ? 'رایگان' : (number_format($slotCost) . ' ریال') ?></strong>
                                             </div>
                                         </div>
 
@@ -1869,18 +1995,28 @@ $qFmt = static function (array $quotas, string $key): string {
                                         <div class="pt-3 border-t border-slate-100 mt-3">
                                             <?php if ($isBookedByMe): ?>
                                                 <?php 
-                                                    // پیدا کردن بلیت مربوطه
+                                                    // پیدا کردن بلیت تاییدشده مربوطه
                                                     $curBooking = null;
                                                     foreach ($myGymBookings as $bkItem) {
-                                                        if ((int)$bkItem['slot_id'] === (int)$slot['id']) {
+                                                        if ((int)$bkItem['slot_id'] === (int)$slot['id'] && $bkItem['status'] === 'confirmed') {
                                                             $curBooking = $bkItem;
                                                             break;
                                                         }
                                                     }
                                                 ?>
-                                                <button type="button" onclick='openGymTicketModal(<?= json_encode($curBooking, JSON_UNESCAPED_UNICODE) ?>)' class="w-full py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5">
-                                                    <span>🖨️</span>
-                                                    <span>مشاهده بلیت دیجیتال</span>
+                                                <?php if ($curBooking): ?>
+                                                    <button type="button" onclick='openGymTicketModal(<?= json_encode($curBooking, JSON_UNESCAPED_UNICODE | JSON_HEX_APOS | JSON_HEX_QUOT) ?>)' class="w-full py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5">
+                                                        <span>🖨️</span>
+                                                        <span>مشاهده بلیت دیجیتال</span>
+                                                    </button>
+                                                <?php endif; ?>
+                                            <?php elseif ($isPastSlot): ?>
+                                                <button type="button" disabled class="w-full py-2 bg-slate-200 text-slate-500 rounded-xl text-xs font-bold cursor-not-allowed text-center">
+                                                    زمان سانس گذشته
+                                                </button>
+                                            <?php elseif ($isGymInactive): ?>
+                                                <button type="button" disabled class="w-full py-2 bg-rose-100 text-rose-500 rounded-xl text-xs font-bold cursor-not-allowed text-center">
+                                                    سالن غیرفعال است
                                                 </button>
                                             <?php elseif ($isBlocked): ?>
                                                 <button type="button" disabled class="w-full py-2 bg-slate-200 text-slate-400 rounded-xl text-xs font-bold cursor-not-allowed text-center">
@@ -1895,29 +2031,30 @@ $qFmt = static function (array $quotas, string $key): string {
                                                     ظرفیت تکمیل است
                                                 </button>
                                             <?php else: ?>
-                                                <?php if (!$canBookToday): ?>
+                                                <?php if (!$canBookThisDay): ?>
                                                     <button type="button" disabled class="w-full py-2 bg-amber-100 text-amber-800 rounded-xl text-[11px] font-bold cursor-not-allowed text-center" title="حداکثر مجاز ۲ سانس در هر روز">
-                                                        سقف ۲ سانس امروز پر شد
+                                                        سقف ۲ سانس این روز پر شد
                                                     </button>
-                                                <?php elseif (!$canBookWeek): ?>
+                                                <?php elseif (!$canBookThisWeek): ?>
                                                     <button type="button" disabled class="w-full py-2 bg-amber-100 text-amber-800 rounded-xl text-[11px] font-bold cursor-not-allowed text-center" title="سقف ۸ ساعت در هفته">
-                                                        سقف ۸ ساعت هفته پر شد
+                                                        سقف ۸ ساعت این هفته پر شد
                                                     </button>
                                                 <?php elseif (!$canAfford): ?>
-                                                    <form method="POST">
+                                                    <?php $quickTopUpAmount = max(10000, $slotCost); ?>
+                                                    <form method="POST" action="?tab=welfare">
                                                         <input type="hidden" name="action_charge_wallet" value="1">
-                                                        <input type="hidden" name="charge_amount" value="<?= $slotCost ?>">
+                                                        <input type="hidden" name="charge_amount" value="<?= $quickTopUpAmount ?>">
                                                         <button type="submit" class="w-full py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-[11px] font-bold transition-all cursor-pointer text-center">
-                                                            شارژ فوری کیف پول و رزرو
+                                                            شارژ فوری کیف پول (<?= number_format($quickTopUpAmount) ?> ریال)
                                                         </button>
                                                     </form>
                                                 <?php else: ?>
-                                                    <form method="POST" onsubmit="return confirm('آیا از رزرو قطعی این سانس سالن بدنسازی اطمینان دارید؟ مبلغ <?= number_format($slotCost) ?> ریال از کیف پول کسر خواهد شد و امکان انصراف وجود ندارد.');">
+                                                    <form method="POST" action="?tab=welfare" onsubmit="return confirm('آیا از رزرو قطعی این سانس سالن بدنسازی اطمینان دارید؟ مبلغ <?= number_format($slotCost) ?> ریال از کیف پول کسر خواهد شد و امکان انصراف وجود ندارد.');">
                                                         <input type="hidden" name="action_book_gym_slot" value="1">
                                                         <input type="hidden" name="slot_id" value="<?= $slot['id'] ?>">
                                                         <button type="submit" class="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-md transition-all cursor-pointer flex items-center justify-center gap-1">
                                                             <span>رزرو فوری نوبت</span>
-                                                            <span class="text-[10px] opacity-80">(<?= number_format($slotCost) ?> ریال)</span>
+                                                            <span class="text-[10px] opacity-80">(<?= $slotCost === 0 ? 'رایگان' : (number_format($slotCost) . ' ریال') ?>)</span>
                                                         </button>
                                                     </form>
                                                 <?php endif; ?>
@@ -2005,12 +2142,12 @@ $qFmt = static function (array $quotas, string $key): string {
                                         </td>
                                         <td class="p-3 text-center">
                                             <?php if ($bk['status'] === 'cancelled_by_manager' || ($bk['refund_status'] ?? '') === 'refunded_to_wallet'): ?>
-                                                <button type="button" onclick='openGymTicketModal(<?= json_encode($bk, JSON_UNESCAPED_UNICODE) ?>)' class="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 mx-auto" title="این نوبت توسط مدیریت لغو شده و مبلغ به کیف پول عودت داده شده است">
+                                                <button type="button" onclick='openGymTicketModal(<?= json_encode($bk, JSON_UNESCAPED_UNICODE | JSON_HEX_APOS | JSON_HEX_QUOT) ?>)' class="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 mx-auto" title="این نوبت توسط مدیریت لغو شده و مبلغ به کیف پول عودت داده شده است">
                                                     <span>🚫</span>
                                                     <span>بلیت باطل‌شده (لغو)</span>
                                                 </button>
                                             <?php else: ?>
-                                                <button type="button" onclick='openGymTicketModal(<?= json_encode($bk, JSON_UNESCAPED_UNICODE) ?>)' class="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 mx-auto">
+                                                <button type="button" onclick='openGymTicketModal(<?= json_encode($bk, JSON_UNESCAPED_UNICODE | JSON_HEX_APOS | JSON_HEX_QUOT) ?>)' class="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 mx-auto">
                                                     <span>🖨️</span>
                                                     <span>چاپ بلیت A4</span>
                                                 </button>
@@ -2377,7 +2514,7 @@ $qFmt = static function (array $quotas, string $key): string {
                             </div>
                             <div>
                                 <span class="text-[10px] text-slate-500 block">محل سالن ورزشی:</span>
-                                <span class="text-slate-800 font-bold"><?= htmlspecialchars($welfareGym['location_name'] ?? 'مجموعه ورزشی شهید همت') ?></span>
+                                <span id="gt-location" class="text-slate-800 font-bold"><?= htmlspecialchars($welfareGym['location'] ?? $welfareGym['location_name'] ?? 'زیرزمین خوابگاه مرکزی صمد') ?></span>
                             </div>
                         </div>
 
@@ -2596,10 +2733,17 @@ $qFmt = static function (array $quotas, string $key): string {
                 dtEl.textContent = `${bk.day_name_fa || bk.day_of_week || ''} - ${bk.slot_date_jalali || ''} ساعت ${bk.start_time ? bk.start_time.substring(0, 5) : ''} الی ${bk.end_time ? bk.end_time.substring(0, 5) : ''}`;
             }
 
+            const locEl = document.getElementById('gt-location');
+            if (locEl && bk.location_name) {
+                locEl.textContent = bk.location_name;
+            }
+
             const costEl = document.getElementById('gt-cost');
             if (costEl) {
-                const cost = parseInt(bk.amount_paid_rials || bk.paid_amount || 0);
-                costEl.textContent = `${bk.duration_hours || 2} ساعت (${cost.toLocaleString('fa-IR')} ریال)`;
+                const rawCost = bk.amount_paid_rials !== undefined && bk.amount_paid_rials !== null ? bk.amount_paid_rials : (bk.paid_amount ?? 0);
+                const cost = parseInt(rawCost, 10) || 0;
+                const hours = parseInt(bk.duration_hours ?? 2, 10) || 2;
+                costEl.textContent = cost === 0 ? `${hours} ساعت (رایگان)` : `${hours} ساعت (${cost.toLocaleString('fa-IR')} ریال)`;
             }
 
             const tokEl = document.getElementById('gt-token-display');

@@ -74,6 +74,7 @@ function samad_default_rbac_matrix(): array
         ['manager', 'dorm:attendance:manage', 'سرشماری شبانه، چاپ و خروجی اکسل', 1],
         ['manager', 'dorm:supervisors:manage', 'مدیریت سرپرستان، شیفت‌ها و کاربران مدیر', 1],
         ['manager', 'dorm:festivals:manage', 'جشنواره‌ها، داوطلبان و صدور فراخوان', 1],
+        ['manager', 'dorm:academic_terms:manage', 'مدیریت فصول تحصیلی، ترم‌ها و دروس کاردانی/کارشناسی', 1],
         ['manager', 'dorm:skills:view', 'مشاهده بانک مهارت‌ها و استعدادیابی', 1],
         ['manager', 'welfare:manage', 'مدیریت خدمات رفاهی و سانس‌های ورزشی', 1],
         ['manager', 'auth:tokens:manage', 'مدیریت توکن‌های JWT، ابطال نشست و ماتریس دسترسی', 1],
@@ -1191,6 +1192,9 @@ function samad_require_page_jwt(
 
 function samad_send_api_json(int $statusCode, array $payload): void
 {
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        @session_write_close();
+    }
     http_response_code($statusCode);
     header('Content-Type: application/json; charset=utf-8');
     header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');

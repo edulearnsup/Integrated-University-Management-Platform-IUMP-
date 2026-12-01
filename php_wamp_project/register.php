@@ -4,6 +4,34 @@
  * شامل بررسی تطابق کد ملی با شماره دانشجویی در جدول منبع (admitted_students)
  */
 require_once 'db.php';
+
+$regAcademicTerms = [];
+$regCoursesByTermDegree = [];
+try {
+    $regAcademicTerms = $pdo->query("
+        SELECT `id`, `term_code`, `academic_year`, `season`, `title`
+        FROM `academic_terms`
+        WHERE `is_active` = 1
+        ORDER BY `academic_year` DESC, FIELD(`season`, 'مهر', 'بهمن'), `id` DESC
+    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    $regCoursesRows = $pdo->query("
+        SELECT `id`, `term_id`, `degree_level`, `course_name`, `course_code`, `unit_count`, `field_of_study`
+        FROM `academic_term_courses`
+        ORDER BY `id` ASC
+    ")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($regCoursesRows as $rc) {
+        $tKey = (string)$rc['term_id'];
+        $dKey = (string)$rc['degree_level'];
+        if (!isset($regCoursesByTermDegree[$tKey])) {
+            $regCoursesByTermDegree[$tKey] = [];
+        }
+        if (!isset($regCoursesByTermDegree[$tKey][$dKey])) {
+            $regCoursesByTermDegree[$tKey][$dKey] = [];
+        }
+        $regCoursesByTermDegree[$tKey][$dKey][] = $rc;
+    }
+} catch (Exception $e) {}
 ?>
 <!DOCTYPE html>
 <html lang="fa" dir="rtl">
@@ -196,6 +224,76 @@ require_once 'db.php';
                             <p class="text-xs text-slate-500 mt-1">مشخصات رشته، نوبت تحصیلی، نشانی و وضعیت درخواست خوابگاه را مشخص کنید.</p>
                         </div>
                         <span class="hidden sm:inline-flex items-center px-3 py-1 rounded-xl bg-indigo-50 text-indigo-700 text-[11px] font-bold border border-indigo-100">گام دوم</span>
+                    </div>
+
+                    <div id="step2-error" class="hidden p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold"></div>
+
+                    <!-- انتخاب ترم / فصل تحصیلی و مقطع (بر اساس تنظیمات پنل مدیریت) -->
+                    <div class="p-4 sm:p-5 bg-indigo-50/70 rounded-2xl border border-indigo-200/90 space-y-4">
+                        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-indigo-200/80 pb-2.5">
+                            <div>
+                                <h3 class="text-xs font-extrabold text-indigo-950">انتخاب فصل و ترم تحصیلی ورودی <span class="text-rose-500">*</span></h3>
+                                <p class="text-[11px] text-indigo-700/90 mt-0.5">مشخص کنید در کدام ترم تحصیلی (مهر یا بهمن) و مقطع ثبت‌نام می‌کنید.</p>
+                            </div>
+                            <span class="px-2.5 py-1 bg-white border border-indigo-200 rounded-lg text-[10px] font-bold text-indigo-700 shrink-0">
+                                طبق فصول تعریف‌شده دانشگاه
+                            </span>
+                        </div>
+
+                        <?php if (empty($regAcademicTerms)): ?>
+                            <div class="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                                در حال حاضر هیچ فصل تحصیلی فعالی برای ثبت‌نام تعریف نشده است. لطفاً با مدیریت سامانه تماس بگیرید.
+                            </div>
+                        <?php else: ?>
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                <?php foreach ($regAcademicTerms as $tIdx => $rTerm): ?>
+                                    <?php $isMehrTerm = (($rTerm['season'] ?? 'مهر') === 'مهر'); ?>
+                                    <label class="relative cursor-pointer">
+                                        <input type="radio" name="academic_term_id" value="<?= (int)$rTerm['id'] ?>" <?= $tIdx === 0 ? 'checked' : '' ?> onchange="renderRegTermCoursesPreview()" class="peer sr-only">
+                                        <div class="p-3.5 rounded-2xl border border-slate-200 bg-white hover:border-indigo-300 peer-checked:border-indigo-500 peer-checked:bg-indigo-50/70 peer-checked:ring-2 peer-checked:ring-indigo-500/20 transition-all flex items-center justify-between gap-2">
+                                            <div class="flex items-center gap-2.5 min-w-0">
+                                                <span class="w-8 h-8 rounded-xl <?= $isMehrTerm ? 'bg-amber-50 border-amber-200 text-amber-700' : 'bg-cyan-500/20 border-cyan-500/30 text-cyan-800' ?> border flex items-center justify-center text-sm shrink-0">
+                                                    <?= $isMehrTerm ? '🍂' : '❄️' ?>
+                                                </span>
+                                                <div class="min-w-0">
+                                                    <span class="text-xs font-extrabold text-slate-900 block truncate"><?= htmlspecialchars($rTerm['title']) ?></span>
+                                                    <span class="text-[10px] text-slate-500 font-mono block">فصل <?= htmlspecialchars($rTerm['season']) ?> · کد ترم: <?= htmlspecialchars($rTerm['term_code']) ?></span>
+                                                </div>
+                                            </div>
+                                            <span class="px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 text-[10px] font-bold shrink-0"><?= htmlspecialchars($rTerm['academic_year']) ?></span>
+                                        </div>
+                                    </label>
+                                <?php endforeach; ?>
+                            </div>
+
+                            <!-- انتخاب مقطع تحصیلی -->
+                            <div>
+                                <span class="block text-xs font-bold text-slate-700 mb-2">انتخاب مقطع تحصیلی <span class="text-rose-500">*</span></span>
+                                <div class="grid grid-cols-2 gap-2.5">
+                                    <label class="cursor-pointer">
+                                        <input type="radio" name="degree_level" value="کاردانی" checked onchange="renderRegTermCoursesPreview()" class="peer sr-only">
+                                        <div class="p-2.5 rounded-xl border border-slate-200 bg-white text-slate-800 peer-checked:border-emerald-500 peer-checked:bg-emerald-100/70 peer-checked:ring-2 peer-checked:ring-indigo-500/20 font-bold text-xs text-center transition-all">
+                                            🎓 مقطع کاردانی
+                                        </div>
+                                    </label>
+                                    <label class="cursor-pointer">
+                                        <input type="radio" name="degree_level" value="کارشناسی" onchange="renderRegTermCoursesPreview()" class="peer sr-only">
+                                        <div class="p-2.5 rounded-xl border border-slate-200 bg-white text-slate-800 peer-checked:border-indigo-500 peer-checked:bg-indigo-50/70 peer-checked:ring-2 peer-checked:ring-indigo-500/20 font-bold text-xs text-center transition-all">
+                                            🏛 مقطع کارشناسی
+                                        </div>
+                                    </label>
+                                </div>
+                            </div>
+
+                            <!-- پیش‌نمایش دروس تعریف‌شده برای ترم و مقطع انتخابی -->
+                            <div id="reg-term-courses-preview" class="p-3 rounded-xl bg-white border border-indigo-200/80 text-xs space-y-2">
+                                <div class="flex items-center justify-between gap-2">
+                                    <span class="font-bold text-slate-800 text-[11px]">📚 دروس ارائه‌شده برای ترم و مقطع انتخابی:</span>
+                                    <span id="reg-term-courses-count" class="px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-700 font-mono text-[10px] font-bold">0 درس</span>
+                                </div>
+                                <div id="reg-term-courses-list" class="flex flex-wrap gap-1.5 text-[11px]"></div>
+                            </div>
+                        <?php endif; ?>
                     </div>
 
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -718,7 +816,47 @@ require_once 'db.php';
         }
     });
 
-    document.getElementById('btn-to-step-3').addEventListener('click', () => goToStep(3));
+    const REG_TERM_COURSES_MAP = <?= json_encode($regCoursesByTermDegree, JSON_UNESCAPED_UNICODE) ?>;
+
+    function renderRegTermCoursesPreview() {
+        const listEl = document.getElementById('reg-term-courses-list');
+        const cntEl = document.getElementById('reg-term-courses-count');
+        if (!listEl || !cntEl) return;
+
+        const checkedTerm = document.querySelector('input[name="academic_term_id"]:checked');
+        const checkedDeg = document.querySelector('input[name="degree_level"]:checked');
+        const termId = checkedTerm ? checkedTerm.value : '';
+        const deg = checkedDeg ? checkedDeg.value : 'کاردانی';
+
+        const courses = (REG_TERM_COURSES_MAP[termId] && REG_TERM_COURSES_MAP[termId][deg]) ? REG_TERM_COURSES_MAP[termId][deg] : [];
+        cntEl.textContent = courses.length + ' درس';
+
+        if (courses.length === 0) {
+            listEl.innerHTML = '<span class="text-slate-400">درسی برای این ترم و مقطع هنوز ثبت نشده است (ثبت‌نام بدون محدودیت امکان‌پذیر است).</span>';
+            return;
+        }
+        listEl.innerHTML = courses.map(c => {
+            const codePart = c.course_code ? ` <span class="font-mono text-indigo-600">(${escapeHtml(c.course_code)})</span>` : '';
+            const unitPart = c.unit_count ? ` · ${escapeHtml(c.unit_count)} واحد` : '';
+            return `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 font-semibold">${escapeHtml(c.course_name)}${codePart}${unitPart}</span>`;
+        }).join('');
+    }
+    renderRegTermCoursesPreview();
+
+    document.getElementById('btn-to-step-3').addEventListener('click', () => {
+        const step2Err = document.getElementById('step2-error');
+        const checkedTerm = document.querySelector('input[name="academic_term_id"]:checked');
+        const checkedDeg = document.querySelector('input[name="degree_level"]:checked');
+        if (step2Err) step2Err.classList.add('hidden');
+        if (!checkedTerm || !checkedDeg) {
+            if (step2Err) {
+                step2Err.textContent = 'لطفاً ترم تحصیلی (مهر یا بهمن) و مقطع تحصیلی (کاردانی یا کارشناسی) را انتخاب نمایید.';
+                step2Err.classList.remove('hidden');
+            }
+            return;
+        }
+        goToStep(3);
+    });
     document.getElementById('btn-to-step-4').addEventListener('click', () => goToStep(4));
 
     document.querySelectorAll('.btn-prev').forEach(btn => {

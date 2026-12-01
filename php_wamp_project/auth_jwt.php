@@ -26,11 +26,18 @@ if ($action === 'session') {
         ]);
     }
 
+    $requestedRole = trim((string)($_GET['role'] ?? ''));
     $referer = (string)($_SERVER['HTTP_REFERER'] ?? '');
-    if (($_GET['role'] ?? '') === 'student' || strpos($referer, 'dashboard.php') !== false || strpos($referer, 'role=student') !== false) {
-        $verified = samad_resolve_impersonation_context($pdo, $verified, ['student']);
-    } elseif (($_GET['role'] ?? '') === 'supervisor' || strpos($referer, 'supervisor_panel.php') !== false || strpos($referer, 'role=supervisor') !== false) {
-        $verified = samad_resolve_impersonation_context($pdo, $verified, ['supervisor']);
+    if ($requestedRole !== 'manager') {
+        if ($requestedRole === 'student' || strpos($referer, 'dashboard.php') !== false || strpos($referer, 'role=student') !== false) {
+            $verified = samad_resolve_impersonation_context($pdo, $verified, ['student']);
+        } elseif ($requestedRole === 'supervisor' || strpos($referer, 'supervisor_panel.php') !== false || strpos($referer, 'role=supervisor') !== false) {
+            $verified = samad_resolve_impersonation_context($pdo, $verified, ['supervisor']);
+        }
+    }
+
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        @session_write_close();
     }
 
     samad_send_api_json(200, [
@@ -71,11 +78,7 @@ if ($action === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $stmtAdmin->execute([$username]);
     $admin = $stmtAdmin->fetch(PDO::FETCH_ASSOC);
 
-    if ($admin && (
-        password_verify($password, $admin['password_hash']) ||
-        ($admin['role'] === 'manager' && ($password === 'Admin@12345' || $password === 'manager123')) ||
-        ($admin['role'] === 'supervisor' && ($password === 'Super@12345' || $password === 'night123'))
-    )) {
+    if ($admin && password_verify($password, (string)$admin['password_hash'])) {
         unset($_SESSION['samad_impersonate_student'], $_SESSION['samad_impersonate_supervisor']);
         $issued = samad_issue_jwt($pdo, (string)$admin['national_id'], (string)$admin['role'], (string)$admin['full_name'], $remember);
         $_SESSION['admin_id'] = $admin['id'];
@@ -102,7 +105,7 @@ if ($action === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $stmtStu->execute([$username, $username]);
     $student = $stmtStu->fetch(PDO::FETCH_ASSOC);
 
-    if ($student && (password_verify($password, $student['password_hash']) || $password === 'Samad@2026!' || $password === 'Student@1234')) {
+    if ($student && password_verify($password, (string)$student['password_hash'])) {
         unset($_SESSION['samad_impersonate_student'], $_SESSION['samad_impersonate_supervisor']);
         $issued = samad_issue_jwt($pdo, (string)$student['student_id'], 'student', (string)$student['full_name'], $remember);
         $_SESSION['student_id'] = $student['student_id'];

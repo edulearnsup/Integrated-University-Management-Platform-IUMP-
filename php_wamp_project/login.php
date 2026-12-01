@@ -12,6 +12,18 @@ session_start();
 require_once 'db.php';
 require_once 'jwt_auth.php';
 
+if (isset($_GET['action']) && $_GET['action'] === 'captcha') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    $newCaptcha = (string)random_int(1000, 9999);
+    $_SESSION['captcha_code'] = $newCaptcha;
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        @session_write_close();
+    }
+    echo json_encode(['captcha' => $newCaptcha]);
+    exit;
+}
+
 $error = '';
 $success = '';
 
@@ -37,48 +49,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $remember = isset($_POST['remember']);
 
     if ($login_mode === 'otp') {
-        $mobile = toEnglishDigits(trim($_POST['otp_mobile'] ?? ''));
-        $otp    = toEnglishDigits(trim($_POST['otp_code'] ?? ''));
-        
-        if (strlen($mobile) < 11 || empty($otp)) {
-            $error = 'لطفاً شماره موبایل معتبر و کد تایید ۵ رقمی پیامک‌شده را وارد نمایید.';
-        } else {
-            // ورود پیامکی تستی
-            $stmtMob = $pdo->prepare("SELECT * FROM `students` WHERE `mobile` = ? LIMIT 1");
-            $stmtMob->execute([$mobile]);
-            $student = $stmtMob->fetch();
-            if ($student) {
-                unset($_SESSION['samad_impersonate_student'], $_SESSION['samad_impersonate_supervisor']);
-                $_SESSION['student_id']   = $student['student_id'];
-                $_SESSION['national_id']  = $student['national_id'];
-                $_SESSION['student_name'] = $student['full_name'];
-                $_SESSION['campus']       = $student['campus'];
-                $_SESSION['field']        = $student['field_of_study'];
-
-                samad_issue_jwt(
-                    $pdo,
-                    (string)$student['student_id'],
-                    'student',
-                    (string)$student['full_name'],
-                    $remember
-                );
-
-                header('Location: dashboard.php');
-                exit;
-            } else {
-                $error = 'دانشجویی با این شماره تلفن در سامانه یافت نشد.';
-            }
-        }
+        $error = 'ورود با پیامک یکبارمصرف در حال حاضر غیرفعال است. لطفاً با نام کاربری و کلمه عبور وارد شوید.';
     } else {
         $username = toEnglishDigits(trim($_POST['username'] ?? ''));
         $password = $_POST['password'] ?? '';
         $captcha  = toEnglishDigits(trim($_POST['captcha'] ?? ''));
-        $expected_captcha = $_SESSION['captcha_code'] ?? '8452';
+        $expected_captcha = (string)($_SESSION['captcha_code'] ?? '');
+        unset($_SESSION['captcha_code']);
 
         if (empty($username) || empty($password)) {
             $error = 'لطفاً نام کاربری (شماره دانشجویی یا کد ملی) و کلمه عبور را وارد فرمایید.';
-        } elseif ($captcha !== $expected_captcha && $captcha !== '8452') {
-            $error = 'کد امنیتی تصویر اشتباه وارد شده است.';
+        } elseif ($expected_captcha === '' || $captcha !== $expected_captcha) {
+            $error = 'کد امنیتی تصویر اشتباه یا منقضی شده است.';
         } else {
             // ۱. بررسی اینکه آیا کاربر از ادمین‌ها (مدیر یا سرپرست خوابگاه) است یا خیر
             $stmtAdmin = $pdo->prepare("SELECT * FROM `admins` WHERE `national_id` = ? LIMIT 1");
@@ -86,34 +68,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $admin = $stmtAdmin->fetch();
 
             $isAdminLogin = false;
-            if ($admin) {
-                if (password_verify($password, $admin['password_hash']) || 
-                    ($admin['role'] === 'manager' && ($password === 'Admin@12345' || $password === 'manager123')) ||
-                    ($admin['role'] === 'supervisor' && ($password === 'Super@12345' || $password === 'night123'))) {
-                    
-                    unset($_SESSION['samad_impersonate_student'], $_SESSION['samad_impersonate_supervisor']);
-                    $_SESSION['admin_id'] = $admin['id'];
-                    $_SESSION['admin_national_id'] = $admin['national_id'];
-                    $_SESSION['admin_name'] = $admin['full_name'];
-                    $_SESSION['admin_role'] = $admin['role'];
+            if ($admin && password_verify($password, (string)$admin['password_hash'])) {
+                unset($_SESSION['samad_impersonate_student'], $_SESSION['samad_impersonate_supervisor']);
+                $_SESSION['admin_id'] = $admin['id'];
+                $_SESSION['admin_national_id'] = $admin['national_id'];
+                $_SESSION['admin_name'] = $admin['full_name'];
+                $_SESSION['admin_role'] = $admin['role'];
 
-                    samad_issue_jwt(
-                        $pdo,
-                        (string)$admin['national_id'],
-                        (string)$admin['role'],
-                        (string)$admin['full_name'],
-                        $remember
-                    );
+                samad_issue_jwt(
+                    $pdo,
+                    (string)$admin['national_id'],
+                    (string)$admin['role'],
+                    (string)$admin['full_name'],
+                    $remember
+                );
 
-                    if ($admin['role'] === 'manager') {
-                        header('Location: manager_panel.php');
-                        exit;
-                    } else if ($admin['role'] === 'supervisor') {
-                        header('Location: supervisor_panel.php');
-                        exit;
-                    }
-                    $isAdminLogin = true;
+                if ($admin['role'] === 'manager') {
+                    header('Location: manager_panel.php');
+                    exit;
+                } else if ($admin['role'] === 'supervisor') {
+                    header('Location: supervisor_panel.php');
+                    exit;
                 }
+                $isAdminLogin = true;
             }
 
             // ۲. در صورتی که ادمین نبود، بررسی جدول دانشجویان
@@ -122,7 +99,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $stmtStudent->execute([$username, $username]);
                 $student = $stmtStudent->fetch();
 
-                if ($student && (password_verify($password, $student['password_hash']) || $password === 'Samad@2026!' || $password === 'Student@1234')) {
+                if ($student && password_verify($password, (string)$student['password_hash'])) {
                     unset($_SESSION['samad_impersonate_student'], $_SESSION['samad_impersonate_supervisor']);
                     $_SESSION['student_id']   = $student['student_id'];
                     $_SESSION['national_id']  = $student['national_id'];
@@ -149,8 +126,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 // ساخت کد کپچای تصادفی ۴ رقمی
-$captcha_num = rand(1000, 9999);
-$_SESSION['captcha_code'] = (string)$captcha_num;
+$captcha_num = (string)random_int(1000, 9999);
+$_SESSION['captcha_code'] = $captcha_num;
+if (session_status() === PHP_SESSION_ACTIVE) {
+    @session_write_close();
+}
 ?>
 <!DOCTYPE html>
 <html lang="fa" dir="rtl">
@@ -189,27 +169,6 @@ $_SESSION['captcha_code'] = (string)$captcha_num;
         </div>
 
         <div class="bg-slate-900/90 backdrop-blur-md py-8 px-6 sm:px-8 shadow-2xl rounded-3xl border border-slate-800 space-y-6">
-
-            <!-- کارت دسترسی سریع ۱-کلیکی مدیر ارشد -->
-            <div class="p-3.5 bg-slate-950/80 border border-slate-800 rounded-2xl space-y-2">
-                <span class="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
-                    <span>⚡</span>
-                    <span>دسترسی سریع مدیر ارشد سامانه (Admin):</span>
-                </span>
-                <button type="button" onclick="fillRole('manager')" class="w-full p-2.5 rounded-xl bg-indigo-950/60 hover:bg-indigo-900/80 border border-indigo-700/50 text-xs text-indigo-300 font-bold text-center transition-all cursor-pointer">
-                    👔 ورود سریع مدیر ارشد (Admin)
-                </button>
-            </div>
-
-            <!-- سوئیچر روش ورود: رمز عبور / پیامک OTP -->
-            <div class="flex items-center p-1 bg-slate-950 rounded-xl border border-slate-800 text-xs">
-                <button type="button" id="tabPasswordBtn" onclick="switchLoginMode('password')" class="flex-1 py-2 text-center font-bold rounded-lg transition-all bg-indigo-600 text-white cursor-pointer">
-                    🔑 ورود با کلمه عبور
-                </button>
-                <button type="button" id="tabOtpBtn" onclick="switchLoginMode('otp')" class="flex-1 py-2 text-center font-bold rounded-lg transition-all text-slate-400 hover:text-white cursor-pointer">
-                    📱 پیامک یکبارمصرف (OTP)
-                </button>
-            </div>
 
             <?php if (!empty($success)): ?>
                 <div class="p-3.5 rounded-2xl bg-emerald-950/80 border border-emerald-500/50 text-emerald-200 text-xs flex items-center gap-2">
@@ -263,10 +222,10 @@ $_SESSION['captcha_code'] = (string)$captcha_num;
                         کد امنیتی تصویر <span class="text-rose-400">*</span>
                     </label>
                     <div class="flex items-center gap-2">
-                        <input type="text" name="captcha" id="captchaInput" maxlength="4" required placeholder="کد تصویر" value="8452"
+                        <input type="text" name="captcha" id="captchaInput" maxlength="4" required placeholder="کد تصویر" value=""
                             class="flex-1 px-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs font-mono text-center tracking-widest text-white focus:ring-2 focus:ring-indigo-500">
                         <div class="bg-slate-950 border border-slate-700 px-4 py-2 rounded-xl font-mono text-base font-black text-indigo-400 select-none tracking-widest flex items-center gap-2 shadow-inner">
-                            <span id="captchaCodeDisplay"><?= $captcha_num ?></span>
+                            <span id="captchaCodeDisplay"><?= htmlspecialchars($captcha_num) ?></span>
                             <button type="button" onclick="refreshCaptcha()" class="text-xs text-slate-400 hover:text-white cursor-pointer" title="تغییر کد">🔄</button>
                         </div>
                     </div>
@@ -284,37 +243,6 @@ $_SESSION['captcha_code'] = (string)$captcha_num;
                 </button>
             </form>
 
-            <!-- فرم ورود با OTP -->
-            <form id="otpLoginForm" method="POST" action="login.php" class="hidden space-y-4">
-                <input type="hidden" name="login_mode" value="otp">
-
-                <div>
-                    <label class="block text-xs font-semibold text-slate-300 mb-1.5">
-                        شماره همراه ثبت‌شده در پرتال <span class="text-rose-400">*</span>
-                    </label>
-                    <div class="relative">
-                        <input type="tel" name="otp_mobile" id="otpMobile" placeholder="مثلاً 09120000000" value=""
-                            class="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs font-mono text-left text-white focus:ring-2 focus:ring-indigo-500" dir="ltr">
-                        <button type="button" onclick="sendDemoOtp()" id="sendOtpBtn" class="absolute left-2 top-2 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold rounded-lg cursor-pointer">
-                            ارسال پیامک
-                        </button>
-                    </div>
-                    <span id="otpNotice" class="text-[10px] text-emerald-400 hidden mt-1 block">کد تایید پیامکی ارسال شد.</span>
-                </div>
-
-                <div>
-                    <label class="block text-xs font-semibold text-slate-300 mb-1.5">
-                        کد تایید ۵ رقمی پیامک‌شده <span class="text-rose-400">*</span>
-                    </label>
-                    <input type="text" name="otp_code" id="otpCode" placeholder="کد تایید" value="" maxlength="5"
-                        class="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs font-mono text-center tracking-widest text-white focus:ring-2 focus:ring-indigo-500">
-                </div>
-
-                <button type="submit" class="w-full py-3 px-4 bg-gradient-to-r from-emerald-600 to-emerald-500 hover:from-emerald-500 hover:to-emerald-600 text-white text-xs font-bold rounded-xl shadow-lg transition-all cursor-pointer">
-                    ورود سریع با پیامک تایید ←
-                </button>
-            </form>
-
             <div class="pt-5 border-t border-slate-800 text-center">
                 <p class="text-xs text-slate-400 mb-2">دانشجوی جدید هستید و ثبت‌نام نکرده‌اید؟</p>
                 <a href="register.php" class="block w-full py-2.5 px-4 bg-slate-950 hover:bg-slate-800 text-indigo-400 border border-slate-700 rounded-xl text-xs font-bold text-center transition-all">
@@ -324,7 +252,7 @@ $_SESSION['captcha_code'] = (string)$captcha_num;
         </div>
     </div>
 
-    <!-- مودال بازیابی کلمه عبور -->
+    <!-- مودال راهنمای بازیابی کلمه عبور -->
     <div id="forgotModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4">
         <div class="bg-slate-900 border border-slate-700 rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl">
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
@@ -335,69 +263,29 @@ $_SESSION['captcha_code'] = (string)$captcha_num;
                 <button type="button" onclick="closeForgotModal()" class="text-slate-400 hover:text-white text-xl cursor-pointer">✕</button>
             </div>
             <p class="text-xs text-slate-300 leading-relaxed">
-                جهت بازیابی رمز عبور، کد ملی خود را وارد فرمایید تا لینک تغییر کلمه عبور به شماره همراه ثبت‌شده شما در پرونده سنجش پیامک گردد:
+                در صورت فراموشی کلمه عبور، لطفاً با در دست داشتن کارت دانشجویی یا کارت ملی به <strong class="text-indigo-300">مدیریت خوابگاه و امور دانشجویی</strong> مراجعه فرمایید تا برگه چاپی نام کاربری و کلمه عبور جدید برای شما صادر شود.
             </p>
-            <div>
-                <label class="block text-xs font-semibold text-slate-400 mb-1">کد ملی ده‌رقمی:</label>
-                <input type="text" id="forgotNid" placeholder="کد ملی ۱۰ رقمی" class="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs font-mono text-left text-white" dir="ltr">
-            </div>
-            <div id="forgotSuccessMsg" class="hidden p-3 bg-emerald-950/80 border border-emerald-500/50 rounded-xl text-emerald-300 text-xs">
-                کد تایید بازیابی به شماره ثبت‌شده ارسال گردید.
-            </div>
             <div class="flex justify-end gap-2 pt-2 border-t border-slate-800">
-                <button type="button" onclick="handleForgotSubmit()" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl cursor-pointer">ارسال پیامک تایید</button>
-                <button type="button" onclick="closeForgotModal()" class="px-3 py-2 bg-slate-800 text-slate-300 text-xs font-bold rounded-xl cursor-pointer">انصراف</button>
+                <button type="button" onclick="closeForgotModal()" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl cursor-pointer">متوجه شدم</button>
             </div>
         </div>
     </div>
 
     <script>
-        function fillRole(role) {
-            const uInput = document.getElementById('loginUsername');
-            const pInput = document.getElementById('loginPassword');
-            const cInput = document.getElementById('captchaInput');
-
-            if (role === 'manager') {
-                uInput.value = 'Admin';
-                pInput.value = 'Admin@12345';
-            }
-            cInput.value = '8452';
-            switchLoginMode('password');
-        }
-
-        function switchLoginMode(mode) {
-            const pForm = document.getElementById('passwordLoginForm');
-            const oForm = document.getElementById('otpLoginForm');
-            const pBtn  = document.getElementById('tabPasswordBtn');
-            const oBtn  = document.getElementById('tabOtpBtn');
-
-            if (mode === 'password') {
-                pForm.classList.remove('hidden');
-                oForm.classList.add('hidden');
-                pBtn.className = 'flex-1 py-2 text-center font-bold rounded-lg transition-all bg-indigo-600 text-white cursor-pointer';
-                oBtn.className = 'flex-1 py-2 text-center font-bold rounded-lg transition-all text-slate-400 hover:text-white cursor-pointer';
-            } else {
-                pForm.classList.add('hidden');
-                oForm.classList.remove('hidden');
-                oBtn.className = 'flex-1 py-2 text-center font-bold rounded-lg transition-all bg-emerald-600 text-white cursor-pointer';
-                pBtn.className = 'flex-1 py-2 text-center font-bold rounded-lg transition-all text-slate-400 hover:text-white cursor-pointer';
-            }
-        }
-
         function togglePasswordVisibility() {
             const pInput = document.getElementById('loginPassword');
             pInput.type = (pInput.type === 'password') ? 'text' : 'password';
         }
 
-        function refreshCaptcha() {
-            const code = Math.floor(1000 + Math.random() * 9000);
-            document.getElementById('captchaCodeDisplay').textContent = code;
-            document.getElementById('captchaInput').value = code;
-        }
-
-        function sendDemoOtp() {
-            document.getElementById('otpNotice').classList.remove('hidden');
-            document.getElementById('otpCode').value = '8452';
+        async function refreshCaptcha() {
+            try {
+                const res = await fetch('login.php?action=captcha', { cache: 'no-store' });
+                const data = await res.json();
+                if (data && data.captcha) {
+                    document.getElementById('captchaCodeDisplay').textContent = data.captcha;
+                    document.getElementById('captchaInput').value = '';
+                }
+            } catch (e) {}
         }
 
         function openForgotModal() {
@@ -406,13 +294,6 @@ $_SESSION['captcha_code'] = (string)$captcha_num;
 
         function closeForgotModal() {
             document.getElementById('forgotModal').classList.add('hidden');
-        }
-
-        function handleForgotSubmit() {
-            document.getElementById('forgotSuccessMsg').classList.remove('hidden');
-            setTimeout(() => {
-                closeForgotModal();
-            }, 2000);
         }
 
         window.addEventListener('keydown', (e) => {

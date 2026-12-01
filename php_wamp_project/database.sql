@@ -52,6 +52,10 @@ CREATE TABLE `students` (
   `photo_path` VARCHAR(255) DEFAULT NULL,
   `password_hash` VARCHAR(255) NOT NULL,
   `wallet_balance` BIGINT NOT NULL DEFAULT 250000 COMMENT 'موجودی کیف پول الکترونیک به ریال',
+  `academic_term_id` INT DEFAULT NULL COMMENT 'شناسه ترم انتخابی ثبت‌نام',
+  `academic_term_code` VARCHAR(50) DEFAULT NULL COMMENT 'کد ترم انتخابی ثبت‌نام',
+  `academic_term_title` VARCHAR(150) DEFAULT NULL COMMENT 'عنوان ترم انتخابی ثبت‌نام',
+  `degree_level` VARCHAR(30) DEFAULT NULL COMMENT 'مقطع تحصیلی (کاردانی یا کارشناسی)',
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_national_id` (`national_id`),
@@ -110,14 +114,17 @@ CREATE TABLE `student_sports_teams` (
 DROP TABLE IF EXISTS `festival_calls`;
 CREATE TABLE `festival_calls` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `entry_type` ENUM('call', 'event', 'calendar', 'achievement') NOT NULL DEFAULT 'call' COMMENT 'نوع کلی: فراخوان، رویداد، تقویم آموزشی، دستاورد',
   `title` VARCHAR(255) NOT NULL,
   `target_category` ENUM('all', 'sports', 'religious', 'robotics', 'cultural', 'technical', 'skillBased') NOT NULL DEFAULT 'all',
   `target_sports_team` VARCHAR(100) DEFAULT NULL,
   `target_skill` VARCHAR(100) DEFAULT NULL,
+  `event_location` VARCHAR(180) DEFAULT NULL COMMENT 'ساعت و مکان برگزاری رویداد',
   `content` TEXT NOT NULL,
   `start_date` VARCHAR(30) DEFAULT NULL COMMENT 'تاریخ شروع بازه فراخوان',
   `deadline_date` VARCHAR(30) NOT NULL COMMENT 'تاریخ و مهلت پایان فراخوان',
   `issued_by` VARCHAR(150) NOT NULL,
+  `is_pinned` TINYINT(1) NOT NULL DEFAULT 0 COMMENT 'پین در صفحه اصلی برای رویداد و دستاورد',
   `is_active` TINYINT(1) DEFAULT 1,
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci;
@@ -594,6 +601,11 @@ CREATE TABLE IF NOT EXISTS `welfare_services` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci;
 
+INSERT INTO `welfare_services` (`title`, `category`, `location`, `hourly_rate_rials`, `slot_duration_hours`, `capacity_per_slot`, `rules_guidelines`, `is_active`)
+SELECT 'سالن بدنسازی و پرورش اندام پردیس', 'gym', 'زیرزمین خوابگاه مرکزی صمد', 50000, 2, 20, 'همراه داشتن کفش ورزشی تمیز، حوله شخصی و کارت دانشجویی الزامی است.', 1
+FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM `welfare_services` WHERE `category` = 'gym');
+
 
 
 CREATE TABLE IF NOT EXISTS `welfare_service_slots` (
@@ -672,5 +684,38 @@ CREATE TABLE `guest_dorm_requests` (
   INDEX `idx_gdr_student` (`student_id`),
   INDEX `idx_gdr_status` (`status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci;
+
+-- ==========================================================
+-- ۱۵. جداول مدیریت فصول تحصیلی و دروس کاردانی / کارشناسی
+-- ==========================================================
+DROP TABLE IF EXISTS `academic_term_courses`;
+DROP TABLE IF EXISTS `academic_terms`;
+CREATE TABLE `academic_terms` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `term_code` VARCHAR(50) NOT NULL UNIQUE COMMENT 'کد اختصاصی ترم تحصیلی',
+  `academic_year` VARCHAR(30) NOT NULL COMMENT 'سال تحصیلی مثل 1404-1405',
+  `season` ENUM('مهر', 'بهمن') NOT NULL COMMENT 'فصل شروع ترم (مهر یا بهمن)',
+  `title` VARCHAR(150) NOT NULL COMMENT 'عنوان نمایشی ترم',
+  `is_active` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '1: فعال برای ثبت‌نام | 0: غیرفعال',
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_term_active` (`is_active`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci;
+
+CREATE TABLE `academic_term_courses` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `term_id` INT NOT NULL,
+  `degree_level` ENUM('کاردانی', 'کارشناسی') NOT NULL COMMENT 'مقطع تحصیلی درس',
+  `course_name` VARCHAR(180) NOT NULL COMMENT 'نام درس',
+  `course_code` VARCHAR(50) DEFAULT NULL COMMENT 'کد درس',
+  `unit_count` INT NOT NULL DEFAULT 3 COMMENT 'تعداد واحد',
+  `field_of_study` VARCHAR(150) DEFAULT NULL COMMENT 'رشته مرتبط یا عمومی',
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_term_courses_term` (`term_id`),
+  INDEX `idx_term_courses_degree` (`term_id`, `degree_level`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci;
+
+INSERT INTO `academic_terms` (`term_code`, `academic_year`, `season`, `title`, `is_active`) VALUES
+('4041', '1404-1405', 'مهر', 'ترم مهر 1404-1405', 1),
+('4042', '1404-1405', 'بهمن', 'ترم بهمن 1404-1405', 1);
 
 SET FOREIGN_KEY_CHECKS = 1;

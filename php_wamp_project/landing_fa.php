@@ -687,30 +687,131 @@
     </div>
     <div class="lg:col-span-4 bg-surface-container p-6 rounded-xl shadow-sm flex flex-col justify-between">
       <div>
-        <div class="flex items-center gap-2 mb-4 text-primary">
-          <span class="material-symbols-outlined text-secondary text-[24px]">campaign</span>
-          <h3 class="font-title-lg text-title-lg font-semibold">تابلو اعلانات واحد نیشابور</h3>
+        <?php
+        $faNoticeCalls = is_array($landingFestivalCalls ?? null) ? $landingFestivalCalls : [];
+        $faCatTagMap = [
+            'all'        => ['label' => 'فراخوان عمومی', 'cls' => 'bg-primary-fixed text-on-primary-fixed'],
+            'general'    => ['label' => 'فراخوان عمومی', 'cls' => 'bg-primary-fixed text-on-primary-fixed'],
+            'sports'     => ['label' => 'ورزشی', 'cls' => 'bg-emerald-100 text-emerald-800'],
+            'technical'  => ['label' => 'فنی و اختراعات', 'cls' => 'bg-blue-100 text-blue-800'],
+            'robotics'   => ['label' => 'رباتیک و هوش مصنوعی', 'cls' => 'bg-cyan-100 text-cyan-800'],
+            'cultural'   => ['label' => 'فرهنگی و هنری', 'cls' => 'bg-rose-100 text-rose-800'],
+            'religious'  => ['label' => 'قرآنی و معارف', 'cls' => 'bg-amber-100 text-amber-800'],
+            'skillBased' => ['label' => 'مهارت‌محور', 'cls' => 'bg-indigo-100 text-indigo-800'],
+        ];
+        $faStatusTagMap = [
+            'active'   => ['label' => 'فعال', 'cls' => 'bg-emerald-100 text-emerald-800'],
+            'upcoming' => ['label' => 'به‌زودی', 'cls' => 'bg-amber-100 text-amber-800'],
+            'expired'  => ['label' => 'پایان‌یافته', 'cls' => 'bg-slate-100 text-slate-600'],
+        ];
+        ?>
+        <div class="flex items-center justify-between gap-2 mb-4 text-primary">
+          <div class="flex items-center gap-2">
+            <span class="material-symbols-outlined text-secondary text-[24px]">campaign</span>
+            <h3 class="font-title-lg text-title-lg font-semibold">تابلو اعلانات واحد نیشابور</h3>
+          </div>
+          <?php if (!empty($faNoticeCalls)): ?>
+            <span class="px-2 py-0.5 rounded bg-surface-container-lowest text-primary font-label-sm text-label-sm font-semibold">
+              <?= count($faNoticeCalls) ?> فراخوان
+            </span>
+          <?php endif; ?>
         </div>
-        <div class="space-y-4">
-          <div class="p-4 bg-surface-container-lowest rounded-lg shadow-sm">
-            <span class="inline-block px-2 py-0.5 rounded bg-error-container text-on-error-container font-label-sm text-label-sm font-semibold mb-1">اطلاعیه آموزش</span>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary">مهلت حذف و اضافه نیم‌سال دوم</h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">تغییرات انتخاب واحد دروس نظری و کارگاهی تا ساعت ۲۴ روز جمعه ۱۵ فروردین فعال است.</p>
+
+        <?php if (empty($faNoticeCalls)): ?>
+          <div class="p-6 bg-surface-container-lowest rounded-lg shadow-sm text-center">
+            <span class="material-symbols-outlined text-outline text-[32px] mb-2">notifications_none</span>
+            <p class="font-body-sm text-body-sm text-on-surface-variant">
+              در حال حاضر فراخوان فعالی در تابلو اعلانات ثبت نشده است.
+            </p>
           </div>
-          <div class="p-4 bg-surface-container-lowest rounded-lg shadow-sm">
-            <span class="inline-block px-2 py-0.5 rounded bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm font-semibold mb-1">امور خوابگاه‌ها</span>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary">ثبت وضعیت تجهیزات اتاق‌های خوابگاه</h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">دانشجویان خوابگاهی می‌توانند گزارش امکانات اتاق خود را در بخش میزکار صمد بررسی و ثبت کنند.</p>
+        <?php else: ?>
+          <div class="space-y-3 max-h-96 overflow-y-auto pl-0.5" id="landingNoticeBoardList">
+            <?php foreach ($faNoticeCalls as $call):
+              $catKey = (string)($call['_category'] ?? $call['target_category'] ?? 'all');
+              $catInfo = $faCatTagMap[$catKey] ?? $faCatTagMap['all'];
+              $statusKey = (string)($call['_status'] ?? 'active');
+              $statusInfo = $faStatusTagMap[$statusKey] ?? $faStatusTagMap['active'];
+              $teamName = trim((string)($call['target_sports_team'] ?? ''));
+              $skillName = trim((string)($call['target_skill'] ?? ''));
+              $callTitle = trim((string)($call['title'] ?? ''));
+              $callBody = trim((string)($call['_content'] ?? $call['content'] ?? $call['description'] ?? ''));
+              $callStart = trim((string)($call['_start_date'] ?? $call['start_date'] ?? ''));
+              $callDeadline = trim((string)($call['_deadline_date'] ?? $call['deadline_date'] ?? ''));
+              $callIssuer = trim((string)($call['_issued_by'] ?? $call['issued_by'] ?? ''));
+              $tagsForModal = [
+                  ['label' => $catInfo['label'], 'cls' => $catInfo['cls']],
+              ];
+              if ($teamName !== '') {
+                  $tagsForModal[] = ['label' => 'تیم ' . $teamName, 'cls' => 'bg-secondary-fixed text-on-secondary-fixed'];
+              }
+              if ($skillName !== '') {
+                  $tagsForModal[] = ['label' => 'مهارت: ' . $skillName, 'cls' => 'bg-indigo-100 text-indigo-800'];
+              }
+              $tagsForModal[] = ['label' => $statusInfo['label'], 'cls' => $statusInfo['cls']];
+              $modalPayload = [
+                  'title' => $callTitle,
+                  'content' => $callBody,
+                  'start_date' => $callStart,
+                  'deadline_date' => $callDeadline,
+                  'issued_by' => $callIssuer,
+                  'tags' => $tagsForModal,
+              ];
+              $searchText = trim($callTitle . ' ' . $callBody . ' ' . $catInfo['label'] . ' ' . $teamName . ' ' . $skillName . ' ' . $statusInfo['label']);
+            ?>
+              <div
+                class="notice-call-card p-4 bg-surface-container-lowest rounded-lg shadow-sm hover:shadow-md transition-all cursor-pointer <?= $statusKey === 'expired' ? 'opacity-75' : '' ?>"
+                data-search="<?= htmlspecialchars($searchText, ENT_QUOTES, 'UTF-8') ?>"
+                data-call="<?= htmlspecialchars(json_encode($modalPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>"
+                onclick="openNoticeCallModal(this)"
+              >
+                <div class="flex flex-wrap items-center gap-1.5 mb-2">
+                  <span class="inline-block px-2 py-0.5 rounded font-label-sm text-label-sm font-semibold <?= $catInfo['cls'] ?>">
+                    <?= htmlspecialchars($catInfo['label'], ENT_QUOTES, 'UTF-8') ?>
+                  </span>
+                  <?php if ($teamName !== ''): ?>
+                    <span class="inline-block px-2 py-0.5 rounded bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm font-semibold">
+                      تیم <?= htmlspecialchars($teamName, ENT_QUOTES, 'UTF-8') ?>
+                    </span>
+                  <?php endif; ?>
+                  <?php if ($skillName !== ''): ?>
+                    <span class="inline-block px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-label-sm text-label-sm font-semibold">
+                      مهارت: <?= htmlspecialchars($skillName, ENT_QUOTES, 'UTF-8') ?>
+                    </span>
+                  <?php endif; ?>
+                  <span class="inline-block px-2 py-0.5 rounded font-label-sm text-label-sm font-semibold <?= $statusInfo['cls'] ?>">
+                    <?= htmlspecialchars($statusInfo['label'], ENT_QUOTES, 'UTF-8') ?>
+                  </span>
+                </div>
+                <h4 class="font-title-lg text-body-md font-semibold text-primary leading-snug">
+                  <?= htmlspecialchars($callTitle, ENT_QUOTES, 'UTF-8') ?>
+                </h4>
+                <?php if ($callBody !== ''): ?>
+                  <p class="font-body-sm text-body-sm text-on-surface-variant mt-1 line-clamp-2">
+                    <?= htmlspecialchars($callBody, ENT_QUOTES, 'UTF-8') ?>
+                  </p>
+                <?php endif; ?>
+                <div class="mt-2.5 pt-2 border-t border-surface-variant/40 flex items-center justify-between gap-2 text-label-sm font-label-sm text-outline">
+                  <span>
+                    <?php if ($statusKey === 'upcoming' && $callStart !== ''): ?>
+                      شروع: <?= htmlspecialchars($callStart, ENT_QUOTES, 'UTF-8') ?>
+                    <?php elseif ($callDeadline !== ''): ?>
+                      مهلت: <?= htmlspecialchars($callDeadline, ENT_QUOTES, 'UTF-8') ?>
+                    <?php elseif ($callIssuer !== ''): ?>
+                      <?= htmlspecialchars($callIssuer, ENT_QUOTES, 'UTF-8') ?>
+                    <?php endif; ?>
+                  </span>
+                  <span class="text-primary font-semibold">جزئیات</span>
+                </div>
+              </div>
+            <?php endforeach; ?>
           </div>
-          <div class="p-4 bg-surface-container-lowest rounded-lg shadow-sm">
-            <span class="inline-block px-2 py-0.5 rounded bg-primary-fixed text-on-primary-fixed font-label-sm text-label-sm font-semibold mb-1">فرهنگی و ورزشی</span>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary">فراخوان جشنواره‌های مهارتی و تیم‌های ورزشی</h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">عضویت در تیم‌های فوتسال، والیبال و ثبت علایق در گراف مهارت‌های پرتال دانشجویی آغاز شد.</p>
-          </div>
-        </div>
+          <p id="landingNoticeSearchEmpty" class="hidden p-4 bg-surface-container-lowest rounded-lg text-center font-body-sm text-body-sm text-on-surface-variant">
+            فراخوانی مطابق جستجوی شما یافت نشد.
+          </p>
+        <?php endif; ?>
       </div>
-      <a class="inline-flex items-center justify-between text-body-sm font-body-sm font-semibold text-primary hover:text-secondary mt-6 pt-4 border-t border-surface-variant/50" href="<?= htmlspecialchars($portalUrl) ?>">
-        <span>مشاهده تمامی اطلاعیه‌های واحد در سامانه صمد</span>
+      <a class="inline-flex items-center justify-between text-body-sm font-body-sm font-semibold text-primary hover:text-secondary mt-6 pt-4 border-t border-surface-variant/50" href="bulletins.php?type=call">
+        <span>نمایش بیشتر (آرشیو کامل فراخوان‌ها)</span>
         <span class="material-symbols-outlined text-[18px] rotate-180">arrow_forward</span>
       </a>
     </div>
@@ -779,51 +880,93 @@
           </a>
         </div>
       </div>
-      <div class="lg:col-span-5 bg-surface-container-lowest p-8 rounded-xl shadow-sm">
-        <div class="flex items-center justify-between pb-6 mb-6 border-b border-surface-variant/40">
-          <div class="flex items-center gap-3">
-            <span class="material-symbols-outlined text-secondary text-[26px]">library_books</span>
-            <h3 class="font-headline-sm text-headline-sm text-primary">دستاوردها و پروژه‌های منتخب</h3>
+      <div class="lg:col-span-5 bg-surface-container-lowest p-8 rounded-xl shadow-sm flex flex-col justify-between">
+        <?php
+        $faAchievements = array_slice(is_array($landingAchievements ?? null) ? $landingAchievements : [], 0, 3);
+        $faAchCatMap = function_exists('samad_landing_category_maps') ? samad_landing_category_maps('fa') : [];
+        ?>
+        <div>
+          <div class="flex items-center justify-between pb-6 mb-6 border-b border-surface-variant/40">
+            <div class="flex items-center gap-3">
+              <span class="material-symbols-outlined text-secondary text-[26px]">library_books</span>
+              <h3 class="font-headline-sm text-headline-sm text-primary">دستاوردها و پروژه‌های منتخب</h3>
+            </div>
+            <span class="font-label-sm text-label-sm text-on-surface-variant font-medium">واحد نیشابور</span>
           </div>
-          <span class="font-label-sm text-label-sm text-on-surface-variant font-medium">سال تحصیلی ۱۴۰۳–۱۴۰۴</span>
+
+          <?php if (empty($faAchievements)): ?>
+            <div class="py-10 px-4 text-center rounded-lg bg-surface-container-low">
+              <span class="material-symbols-outlined text-outline text-[32px] mb-2">workspace_premium</span>
+              <p class="font-body-sm text-body-sm text-on-surface-variant">
+                در حال حاضر دستاوردی در سامانه ثبت نشده است.
+              </p>
+            </div>
+          <?php else: ?>
+            <div class="space-y-6">
+              <?php foreach ($faAchievements as $idx => $ach):
+                $achCatKey = (string)($ach['_category'] ?? $ach['target_category'] ?? 'all');
+                $achCatInfo = $faAchCatMap[$achCatKey] ?? ['label' => 'دستاورد علمی و مهارتی', 'cls' => 'bg-surface-container text-primary'];
+                $achDateLabel = function_exists('samad_landing_format_calendar_range')
+                    ? samad_landing_format_calendar_range($ach['_start_date'] ?? '', $ach['_deadline_date'] ?? '', 'fa')
+                    : (string)($ach['_deadline_date'] ?? '');
+                $achTitle = trim((string)($ach['title'] ?? ''));
+                $achBody = trim((string)($ach['_content'] ?? ''));
+                $achDomain = trim((string)($ach['target_skill'] ?? ''));
+                $achIssuer = trim((string)($ach['_issued_by'] ?? ''));
+                $achPinned = !empty($ach['_is_pinned']);
+                $achTags = [['label' => $achCatInfo['label'], 'cls' => $achCatInfo['cls']]];
+                if ($achPinned) {
+                    $achTags[] = ['label' => 'پین‌شده', 'cls' => 'bg-amber-100 text-amber-800'];
+                }
+                if ($achDomain !== '') {
+                    $achTags[] = ['label' => 'حوزه: ' . $achDomain, 'cls' => 'bg-indigo-100 text-indigo-800'];
+                }
+                $achPayload = [
+                    'title' => $achTitle,
+                    'content' => $achBody,
+                    'start_date' => $ach['_start_date'] ?? '',
+                    'deadline_date' => $ach['_deadline_date'] ?? '',
+                    'issued_by' => $achIssuer,
+                    'domain' => $achDomain,
+                    'tags' => $achTags,
+                ];
+                $isLastAch = ($idx === count($faAchievements) - 1);
+              ?>
+                <div class="<?= $isLastAch ? '' : 'pb-6 border-b border-surface-variant/40' ?> cursor-pointer" data-call="<?= htmlspecialchars(json_encode($achPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>" onclick="openNoticeCallModal(this)">
+                  <div class="flex flex-wrap items-center gap-2 mb-1.5 text-label-sm font-label-sm">
+                    <span class="px-2 py-0.5 rounded font-semibold <?= $achCatInfo['cls'] ?>">
+                      <?= htmlspecialchars($achCatInfo['label'], ENT_QUOTES, 'UTF-8') ?>
+                    </span>
+                    <?php if ($achPinned): ?>
+                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                        <span>📌</span>
+                        <span>پین‌شده</span>
+                      </span>
+                    <?php endif; ?>
+                    <?php if ($achDateLabel !== ''): ?>
+                      <span class="text-outline"><?= htmlspecialchars($achDateLabel, ENT_QUOTES, 'UTF-8') ?></span>
+                    <?php endif; ?>
+                  </div>
+                  <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary leading-snug">
+                    <?= htmlspecialchars($achTitle, ENT_QUOTES, 'UTF-8') ?>
+                  </h4>
+                  <?php if ($achBody !== ''): ?>
+                    <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5 line-clamp-2">
+                      <?= htmlspecialchars($achBody, ENT_QUOTES, 'UTF-8') ?>
+                    </p>
+                  <?php endif; ?>
+                  <?php if ($achDomain !== ''): ?>
+                    <div class="mt-2 text-label-sm font-label-sm text-secondary font-medium">
+                      حوزه: <?= htmlspecialchars($achDomain, ENT_QUOTES, 'UTF-8') ?>
+                    </div>
+                  <?php endif; ?>
+                </div>
+              <?php endforeach; ?>
+            </div>
+          <?php endif; ?>
         </div>
-        <div class="space-y-6">
-          <div class="pb-6 border-b border-surface-variant/40">
-            <div class="flex items-center gap-2 mb-1">
-              <span class="font-label-sm text-label-sm px-2 py-0.5 rounded bg-surface-container font-semibold text-primary">المپیاد ملی مهارت</span>
-              <span class="font-label-sm text-label-sm text-outline">اسفند ۱۴۰۳</span>
-            </div>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary cursor-pointer leading-snug">
-              کسب رتبه‌های برتر استانی در گرایش‌های طراحی وب، تراش CNC و تأسیسات الکتریکی
-            </h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">توسط دانشجویان کارشناسی ناپیوسته دانشگاه ملی مهارت نیشابور</p>
-            <div class="mt-2 text-label-sm font-label-sm text-secondary font-medium">حوزه: مهارت‌های صنعتی و فناوری اطلاعات</div>
-          </div>
-          <div class="pb-6 border-b border-surface-variant/40">
-            <div class="flex items-center gap-2 mb-1">
-              <span class="font-label-sm text-label-sm px-2 py-0.5 rounded bg-surface-container font-semibold text-primary">طرح کاربردی بومی</span>
-              <span class="font-label-sm text-label-sm text-outline">بهمن ۱۴۰۳</span>
-            </div>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary cursor-pointer leading-snug">
-              طراحی و ساخت سامانه هوشمند پایش دما و رطوبت گلخانه‌های صنعتی منطقه نیشابور
-            </h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">پروژه مشترک گروه برق، الکترونیک و فناوری اطلاعات</p>
-            <div class="mt-2 text-label-sm font-label-sm text-secondary font-medium">حوزه: اتوماسیون و اینترنت اشیاء (IoT)</div>
-          </div>
-          <div>
-            <div class="flex items-center gap-2 mb-1">
-              <span class="font-label-sm text-label-sm px-2 py-0.5 rounded bg-surface-container font-semibold text-primary">تحول دیجیتال دانشگاهی</span>
-              <span class="font-label-sm text-label-sm text-outline">آذر ۱۴۰۳</span>
-            </div>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary cursor-pointer leading-snug">
-              راه‌اندازی سامانه یکپارچه مدیریت خوابگاه و گراف مهارت‌های دانشجویی (صمد)
-            </h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">ویژه پایش مهارت‌ها، جشنواره‌ها و امور رفاهی دانشجویان واحد نیشابور</p>
-            <div class="mt-2 text-label-sm font-label-sm text-secondary font-medium">حوزه: نرم‌افزارهای سازمانی دانشجویی</div>
-          </div>
-        </div>
-        <a class="mt-6 inline-flex items-center gap-2 font-title-lg text-body-sm text-primary font-semibold hover:text-secondary" href="<?= htmlspecialchars($portalUrl) ?>">
-          <span>مشاهده گراف مهارت‌ها و جشنواره‌ها در پرتال صمد</span>
+        <a class="mt-6 pt-4 border-t border-surface-variant/40 inline-flex items-center justify-between font-title-lg text-body-sm text-primary font-semibold hover:text-secondary" href="bulletins.php?type=achievement">
+          <span>نمایش بیشتر دستاوردها</span>
           <span class="material-symbols-outlined text-[16px] rotate-180">arrow_forward</span>
         </a>
       </div>
@@ -926,79 +1069,102 @@
   <div class="max-w-7xl mx-auto px-6 lg:px-12">
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-12">
       <div class="lg:col-span-7">
-        <div class="inline-flex items-center gap-2 mb-2">
-          <span class="w-8 h-[2px] bg-secondary"></span>
-          <span class="font-label-md text-label-md text-secondary font-semibold">همایش‌ها، جشنواره‌ها و برنامه‌های دانشجویی</span>
+        <?php
+        $faUpcomingEvents = array_slice(is_array($landingUpcomingEvents ?? null) ? $landingUpcomingEvents : [], 0, 3);
+        $faCalendarItems = array_slice(is_array($landingCalendarItems ?? null) ? $landingCalendarItems : [], 0, 4);
+        $faEventCatMap = function_exists('samad_landing_category_maps') ? samad_landing_category_maps('fa') : [];
+        ?>
+        <div class="flex flex-wrap items-end justify-between gap-4 mb-8">
+          <div>
+            <div class="inline-flex items-center gap-2 mb-2">
+              <span class="w-8 h-[2px] bg-secondary"></span>
+              <span class="font-label-md text-label-md text-secondary font-semibold">همایش‌ها، جشنواره‌ها و برنامه‌های دانشجویی</span>
+            </div>
+            <h2 class="font-headline-lg text-headline-lg text-primary">رویدادهای پیش‌رو در واحد نیشابور</h2>
+          </div>
+          <a class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1" href="bulletins.php?type=event">
+            <span>نمایش بیشتر رویدادها</span>
+            <span class="material-symbols-outlined text-[16px] rotate-180">arrow_forward</span>
+          </a>
         </div>
-        <h2 class="font-headline-lg text-headline-lg text-primary mb-8">رویدادهای پیش‌رو در واحد نیشابور</h2>
-        <div class="space-y-4">
-          <div class="p-6 rounded-xl bg-surface-container-lowest shadow-sm hover:shadow-md transition-all flex items-start gap-6">
-            <div class="flex flex-col items-center justify-center w-16 h-18 bg-surface-container rounded-lg p-2 flex-shrink-0 text-center">
-              <span class="font-label-sm text-label-sm text-secondary font-bold">فروردین</span>
-              <span class="font-headline-md text-headline-md font-semibold text-primary leading-none mt-1">۱۵</span>
-            </div>
-            <div class="flex-1">
-              <div class="flex items-center gap-2 text-label-sm font-label-sm text-outline mb-1">
-                <span class="material-symbols-outlined text-[14px]">schedule</span>
-                <span>ساعت ۱۰:۰۰ تا ۱۲:۳۰ • سالن اجتماعات واحد نیشابور</span>
-              </div>
-              <h3 class="font-title-lg text-title-lg text-primary hover:text-secondary cursor-pointer leading-snug">کارگاه تخصصی آشنایی با بازار کار و مسیرهای شغلی مهارت‌محور</h3>
-              <p class="font-body-sm text-body-sm text-on-surface-variant mt-2 leading-relaxed">
-                نشست تخصصی با حضور مدیران فنی واحدهای صنعتی شهرک صنعتی خیام نیشابور و اساتید گروه‌های مهندسی.
-              </p>
-              <div class="mt-3 flex items-center gap-4">
-                <a class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1" href="<?= htmlspecialchars($portalUrl) ?>">
-                  <span>ثبت حضور در پرتال دانشجویی</span>
-                  <span class="material-symbols-outlined text-[16px] rotate-180">arrow_forward</span>
-                </a>
-              </div>
-            </div>
+
+        <?php if (empty($faUpcomingEvents)): ?>
+          <div class="p-8 rounded-xl bg-surface-container-lowest shadow-sm text-center">
+            <span class="material-symbols-outlined text-outline text-[36px] mb-2">event_busy</span>
+            <p class="font-body-md text-body-md text-on-surface-variant">
+              در حال حاضر رویدادی در بخش رویدادهای پیش‌رو ثبت نشده است.
+            </p>
           </div>
-          <div class="p-6 rounded-xl bg-surface-container-lowest shadow-sm hover:shadow-md transition-all flex items-start gap-6">
-            <div class="flex flex-col items-center justify-center w-16 h-18 bg-surface-container rounded-lg p-2 flex-shrink-0 text-center">
-              <span class="font-label-sm text-label-sm text-secondary font-bold">فروردین</span>
-              <span class="font-headline-md text-headline-md font-semibold text-primary leading-none mt-1">۲۲</span>
-            </div>
-            <div class="flex-1">
-              <div class="flex items-center gap-2 text-label-sm font-label-sm text-outline mb-1">
-                <span class="material-symbols-outlined text-[14px]">schedule</span>
-                <span>ساعت ۹:۰۰ تا ۱۴:۰۰ • محوطه کارگاه‌های مرکزی</span>
+        <?php else: ?>
+          <div class="space-y-4">
+            <?php foreach ($faUpcomingEvents as $ev):
+              $evParts = $ev['_start_parts'] ?? [];
+              $evMonth = ($evParts['month_fa'] ?? '') !== '' ? $evParts['month_fa'] : 'رویداد';
+              $evDay = ($evParts['day_fa'] ?? '') !== '' ? $evParts['day_fa'] : '—';
+              $evLoc = trim((string)($ev['_event_location'] ?? ''));
+              $evTitle = trim((string)($ev['title'] ?? ''));
+              $evBody = trim((string)($ev['_content'] ?? ''));
+              $evPinned = !empty($ev['_is_pinned']);
+              $evCatKey = (string)($ev['_category'] ?? 'all');
+              $evCatInfo = $faEventCatMap[$evCatKey] ?? ['label' => 'رویداد دانشگاهی', 'cls' => 'bg-primary-fixed text-on-primary-fixed'];
+              $evTags = [['label' => $evCatInfo['label'], 'cls' => $evCatInfo['cls']]];
+              if ($evPinned) {
+                  $evTags[] = ['label' => 'پین‌شده', 'cls' => 'bg-amber-100 text-amber-800'];
+              }
+              $evPayload = [
+                  'title' => $evTitle,
+                  'content' => $evBody,
+                  'start_date' => $ev['_start_date'] ?? '',
+                  'deadline_date' => $ev['_deadline_date'] ?? '',
+                  'issued_by' => $ev['_issued_by'] ?? '',
+                  'event_location' => $evLoc,
+                  'tags' => $evTags,
+              ];
+            ?>
+              <div class="p-6 rounded-xl bg-surface-container-lowest shadow-sm hover:shadow-md transition-all flex items-start gap-6 cursor-pointer" data-call="<?= htmlspecialchars(json_encode($evPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>" onclick="openNoticeCallModal(this)">
+                <div class="flex flex-col items-center justify-center w-16 h-18 bg-surface-container rounded-lg p-2 flex-shrink-0 text-center">
+                  <span class="font-label-sm text-label-sm text-secondary font-bold"><?= htmlspecialchars($evMonth, ENT_QUOTES, 'UTF-8') ?></span>
+                  <span class="font-headline-md text-headline-md font-semibold text-primary leading-none mt-1"><?= htmlspecialchars($evDay, ENT_QUOTES, 'UTF-8') ?></span>
+                </div>
+                <div class="flex-1">
+                  <div class="flex flex-wrap items-center gap-2 text-label-sm font-label-sm text-outline mb-1">
+                    <?php if ($evPinned): ?>
+                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                        <span>📌</span>
+                        <span>پین‌شده</span>
+                      </span>
+                    <?php endif; ?>
+                    <?php if ($evLoc !== ''): ?>
+                      <span class="inline-flex items-center gap-1">
+                        <span class="material-symbols-outlined text-[14px]">schedule</span>
+                        <span><?= htmlspecialchars($evLoc, ENT_QUOTES, 'UTF-8') ?></span>
+                      </span>
+                    <?php elseif (!empty($ev['_start_date'])): ?>
+                      <span class="inline-flex items-center gap-1">
+                        <span class="material-symbols-outlined text-[14px]">calendar_today</span>
+                        <span><?= htmlspecialchars(samad_landing_to_persian_digits($ev['_start_date']), ENT_QUOTES, 'UTF-8') ?></span>
+                      </span>
+                    <?php endif; ?>
+                  </div>
+                  <h3 class="font-title-lg text-title-lg text-primary hover:text-secondary leading-snug">
+                    <?= htmlspecialchars($evTitle, ENT_QUOTES, 'UTF-8') ?>
+                  </h3>
+                  <?php if ($evBody !== ''): ?>
+                    <p class="font-body-sm text-body-sm text-on-surface-variant mt-2 leading-relaxed line-clamp-2">
+                      <?= htmlspecialchars($evBody, ENT_QUOTES, 'UTF-8') ?>
+                    </p>
+                  <?php endif; ?>
+                  <div class="mt-3 flex items-center gap-4">
+                    <span class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1">
+                      <span>مشاهده جزئیات رویداد</span>
+                      <span class="material-symbols-outlined text-[16px] rotate-180">arrow_forward</span>
+                    </span>
+                  </div>
+                </div>
               </div>
-              <h3 class="font-title-lg text-title-lg text-primary hover:text-secondary cursor-pointer leading-snug">نمایشگاه دستاوردهای فنی، رباتیک و اختراعات دانشجویی نیشابور</h3>
-              <p class="font-body-sm text-body-sm text-on-surface-variant mt-2 leading-relaxed">
-                معرفی پروژه‌های برگزیده دانشجویان جهت شرکت در جشنواره‌های منطقه‌ای و کشوری دانشگاه ملی مهارت.
-              </p>
-              <div class="mt-3 flex items-center gap-4">
-                <a class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1" href="<?= htmlspecialchars($portalUrl) ?>">
-                  <span>مشاهده فراخوان‌های جشنواره</span>
-                  <span class="material-symbols-outlined text-[16px] rotate-180">arrow_forward</span>
-                </a>
-              </div>
-            </div>
+            <?php endforeach; ?>
           </div>
-          <div class="p-6 rounded-xl bg-surface-container-lowest shadow-sm hover:shadow-md transition-all flex items-start gap-6">
-            <div class="flex flex-col items-center justify-center w-16 h-18 bg-surface-container rounded-lg p-2 flex-shrink-0 text-center">
-              <span class="font-label-sm text-label-sm text-secondary font-bold">اردیبهشت</span>
-              <span class="font-headline-md text-headline-md font-semibold text-primary leading-none mt-1">۲۹</span>
-            </div>
-            <div class="flex-1">
-              <div class="flex items-center gap-2 text-label-sm font-label-sm text-outline mb-1">
-                <span class="material-symbols-outlined text-[14px]">schedule</span>
-                <span>ساعت ۱۶:۰۰ تا ۱۸:۳۰ • سالن ورزشی پردیس</span>
-              </div>
-              <h3 class="font-title-lg text-title-lg text-primary hover:text-secondary cursor-pointer leading-snug">مسابقات جام بهاره فوتسال و والیبال خوابگاه‌های دانشجویی</h3>
-              <p class="font-body-sm text-body-sm text-on-surface-variant mt-2 leading-relaxed">
-                رقابت دوستانه بین تیم‌های خوابگاهی و رشته‌های مختلف دانشگاه ملی مهارت واحد نیشابور.
-              </p>
-              <div class="mt-3 flex items-center gap-4">
-                <a class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1" href="<?= htmlspecialchars($portalUrl) ?>">
-                  <span>ثبت‌نام تیم‌های ورزشی</span>
-                  <span class="material-symbols-outlined text-[16px] rotate-180">arrow_forward</span>
-                </a>
-              </div>
-            </div>
-          </div>
-        </div>
+        <?php endif; ?>
       </div>
       <div class="lg:col-span-5 bg-surface-container-lowest p-8 rounded-xl shadow-sm flex flex-col justify-between">
         <div>
@@ -1007,41 +1173,49 @@
               <span class="material-symbols-outlined text-secondary text-[26px]">event_note</span>
               <h3 class="font-headline-sm text-headline-sm text-primary">تقویم آموزشی</h3>
             </div>
-            <span class="font-label-sm text-label-sm text-secondary font-bold">نیم‌سال بهار و پاییز ۱۴۰۴</span>
+            <span class="font-label-sm text-label-sm text-secondary font-bold">واحد نیشابور</span>
           </div>
-          <div class="space-y-6">
-            <div class="flex items-start gap-4">
-              <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">۲۶ فروردین</div>
-              <div>
-                <h4 class="font-title-lg text-body-md font-semibold text-primary">پایان ثبت‌نام جشنواره‌های مهارتی</h4>
-                <p class="font-body-sm text-body-sm text-on-surface-variant">آخرین مهلت ثبت مهارت‌ها و اعلام آمادگی در جشنواره‌های فنی، فرهنگی و ورزشی صمد.</p>
-              </div>
+          <?php if (empty($faCalendarItems)): ?>
+            <div class="py-10 px-4 text-center rounded-lg bg-surface-container-low">
+              <span class="material-symbols-outlined text-outline text-[32px] mb-2">calendar_month</span>
+              <p class="font-body-sm text-body-sm text-on-surface-variant">
+                در حال حاضر موردی برای تقویم آموزشی ثبت نشده است.
+              </p>
             </div>
-            <div class="flex items-start gap-4">
-              <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">۱۲ اردیبهشت</div>
-              <div>
-                <h4 class="font-title-lg text-body-md font-semibold text-primary">مهلت نهایی حذف اضطراری یک درس</h4>
-                <p class="font-body-sm text-body-sm text-on-surface-variant">آخرین روز ثبت درخواست حذف اضطراری دروس نظری مقطع کاردانی و کارشناسی.</p>
-              </div>
+          <?php else: ?>
+            <div class="space-y-6">
+              <?php foreach ($faCalendarItems as $cal):
+                $calDateChip = function_exists('samad_landing_format_calendar_range')
+                    ? samad_landing_format_calendar_range($cal['_start_date'] ?? '', $cal['_deadline_date'] ?? '', 'fa')
+                    : (string)($cal['_deadline_date'] ?? '');
+                $calTitle = trim((string)($cal['title'] ?? ''));
+                $calBody = trim((string)($cal['_content'] ?? ''));
+                $calPayload = [
+                    'title' => $calTitle,
+                    'content' => $calBody,
+                    'start_date' => $cal['_start_date'] ?? '',
+                    'deadline_date' => $cal['_deadline_date'] ?? '',
+                    'issued_by' => $cal['_issued_by'] ?? '',
+                    'tags' => [['label' => 'تقویم آموزشی', 'cls' => 'bg-primary-fixed text-on-primary-fixed']],
+                ];
+              ?>
+                <div class="flex items-start gap-4 cursor-pointer" data-call="<?= htmlspecialchars(json_encode($calPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>" onclick="openNoticeCallModal(this)">
+                  <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">
+                    <?= htmlspecialchars($calDateChip !== '' ? $calDateChip : 'بازه آموزشی', ENT_QUOTES, 'UTF-8') ?>
+                  </div>
+                  <div>
+                    <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary"><?= htmlspecialchars($calTitle, ENT_QUOTES, 'UTF-8') ?></h4>
+                    <?php if ($calBody !== ''): ?>
+                      <p class="font-body-sm text-body-sm text-on-surface-variant line-clamp-2"><?= htmlspecialchars($calBody, ENT_QUOTES, 'UTF-8') ?></p>
+                    <?php endif; ?>
+                  </div>
+                </div>
+              <?php endforeach; ?>
             </div>
-            <div class="flex items-start gap-4">
-              <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">۲۹ اردیبهشت – ۱۴ خرداد</div>
-              <div>
-                <h4 class="font-title-lg text-body-md font-semibold text-primary">بازه امتحانات عملی و نظری پایان ترم</h4>
-                <p class="font-body-sm text-body-sm text-on-surface-variant">برگزاری آزمون‌های کارگاهی و امتحانات پایانی در ساختمان‌های آموزشی واحد نیشابور.</p>
-              </div>
-            </div>
-            <div class="flex items-start gap-4">
-              <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">۲۰ خرداد</div>
-              <div>
-                <h4 class="font-title-lg text-body-md font-semibold text-primary">شروع دوره کارآموزی تابستانی در صنایع</h4>
-                <p class="font-body-sm text-body-sm text-on-surface-variant">معرفی دانشجویان واجد شرایط به کارخانه‌ها و شرکت‌های فنی شهرستان نیشابور و استان.</p>
-              </div>
-            </div>
-          </div>
+          <?php endif; ?>
         </div>
-        <a class="mt-8 p-3 rounded bg-surface-container hover:bg-surface-variant text-primary text-center font-title-lg text-body-sm font-semibold transition-colors" href="<?= htmlspecialchars($portalUrl) ?>">
-          دریافت تقویم آموزشی سال تحصیلی ۱۴۰۴–۱۴۰۵
+        <a class="mt-8 p-3 rounded bg-surface-container hover:bg-surface-variant text-primary text-center font-title-lg text-body-sm font-semibold transition-colors" href="bulletins.php?type=calendar">
+          نمایش بیشتر تقویم آموزشی
         </a>
       </div>
     </div>
@@ -1227,27 +1401,28 @@
   </div>
 </footer>
 
-<!-- نوار دسترسی سریع ۱-کلیکی مدیر ارشد سامانه صمد -->
-<div class="sticky bottom-0 z-40 bg-primary-container/95 backdrop-blur-md border-t border-secondary/30 text-on-primary px-4 py-2.5 shadow-2xl">
-  <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
-    <div class="flex items-center gap-2 text-label-md font-semibold text-secondary-fixed">
-      <span class="material-symbols-outlined text-[18px]">bolt</span>
-      <span>دسترسی سریع مدیر ارشد سامانه صمد:</span>
+<!-- پایان فوتر اصلی پورتال -->
+
+<!-- مودال نمایش جزئیات کامل فراخوان در تابلو اعلانات -->
+<div id="noticeCallModal" class="hidden fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" onclick="if (event.target === this) closeNoticeCallModal();">
+  <div class="bg-surface-container-lowest rounded-2xl shadow-2xl max-w-lg w-full p-6 space-y-4">
+    <div class="flex items-start justify-between gap-3 border-b border-surface-variant/50 pb-3">
+      <div class="space-y-2">
+        <div id="noticeModalTags" class="flex flex-wrap items-center gap-1.5"></div>
+        <h3 id="noticeModalTitle" class="font-title-lg text-title-lg text-primary font-bold leading-snug"></h3>
+      </div>
+      <button type="button" onclick="closeNoticeCallModal()" aria-label="بستن" class="w-8 h-8 rounded-full bg-surface-container text-on-surface-variant hover:text-primary flex items-center justify-center cursor-pointer shrink-0">
+        <span class="material-symbols-outlined text-[18px]">close</span>
+      </button>
     </div>
-    <div class="flex flex-wrap items-center gap-2">
-      <form method="POST" action="login.php" class="inline">
-        <input type="hidden" name="username" value="Admin">
-        <input type="hidden" name="password" value="Admin@12345">
-        <input type="hidden" name="captcha" value="8452">
-        <button type="submit" class="px-3 py-1.5 rounded bg-secondary text-on-secondary hover:bg-secondary-container hover:text-on-secondary-container text-label-sm font-bold transition-colors cursor-pointer">
-          ورود مدیر ارشد سامانه (Admin)
-        </button>
-      </form>
-      <a href="login.php" class="px-3 py-1.5 rounded bg-surface-container-lowest/15 hover:bg-surface-container-lowest/25 text-on-primary text-label-sm font-bold transition-colors">
-        صفحه ورود
-      </a>
-      <a href="register.php" class="px-3 py-1.5 rounded border border-secondary-fixed/40 text-secondary-fixed hover:bg-secondary-fixed hover:text-on-secondary-fixed text-label-sm font-bold transition-colors">
-        ثبت‌نام جدید
+    <p id="noticeModalBody" class="font-body-sm text-body-sm text-on-surface leading-relaxed whitespace-pre-line max-h-60 overflow-y-auto"></p>
+    <div id="noticeModalMeta" class="pt-3 border-t border-surface-variant/50 flex flex-wrap items-center justify-between gap-2 text-label-sm font-label-sm text-on-surface-variant"></div>
+    <div class="flex items-center justify-end gap-2 pt-2">
+      <button type="button" onclick="closeNoticeCallModal()" class="px-4 py-2 rounded bg-surface-container text-on-surface text-label-md font-semibold cursor-pointer hover:bg-surface-variant transition-colors">
+        بستن
+      </button>
+      <a href="<?= htmlspecialchars($portalUrl ?? 'login.php') ?>" class="px-4 py-2 rounded bg-primary text-on-primary text-label-md font-semibold hover:bg-primary-container transition-colors">
+        ورود به پرتال و ثبت‌نام
       </a>
     </div>
   </div>
@@ -1257,6 +1432,52 @@
 function toggleMobileDrawer() {
   const drawer = document.getElementById('mobileNavDrawer');
   if (drawer) drawer.classList.toggle('hidden');
+}
+
+function openNoticeCallModal(el) {
+  if (!el) return;
+  let data = null;
+  try {
+    data = JSON.parse(el.getAttribute('data-call') || '{}');
+  } catch (e) {
+    return;
+  }
+  const modal = document.getElementById('noticeCallModal');
+  const tagsBox = document.getElementById('noticeModalTags');
+  const titleEl = document.getElementById('noticeModalTitle');
+  const bodyEl = document.getElementById('noticeModalBody');
+  const metaEl = document.getElementById('noticeModalMeta');
+  if (!modal || !tagsBox || !titleEl || !bodyEl || !metaEl) return;
+
+  tagsBox.innerHTML = '';
+  (Array.isArray(data.tags) ? data.tags : []).forEach(tag => {
+    const span = document.createElement('span');
+    span.className = 'inline-block px-2 py-0.5 rounded font-label-sm text-label-sm font-semibold ' + (tag.cls || 'bg-primary-fixed text-on-primary-fixed');
+    span.textContent = tag.label || '';
+    tagsBox.appendChild(span);
+  });
+
+  titleEl.textContent = data.title || '';
+  bodyEl.textContent = data.content || 'توضیحات تکمیلی این فراخوان در پرتال دانشجویی صمد قابل مشاهده است.';
+
+  const metaParts = [];
+  if (data.event_location) metaParts.push('زمان و مکان: ' + data.event_location);
+  if (data.domain) metaParts.push('حوزه: ' + data.domain);
+  if (data.start_date && data.deadline_date && data.start_date === data.deadline_date) {
+    metaParts.push('تاریخ ثبت: ' + data.start_date);
+  } else {
+    if (data.start_date) metaParts.push('شروع: ' + data.start_date);
+    if (data.deadline_date) metaParts.push('مهلت / تاریخ: ' + data.deadline_date);
+  }
+  if (data.issued_by) metaParts.push('صادرکننده: ' + data.issued_by);
+  metaEl.textContent = metaParts.join('  •  ');
+
+  modal.classList.remove('hidden');
+}
+
+function closeNoticeCallModal() {
+  const modal = document.getElementById('noticeCallModal');
+  if (modal) modal.classList.add('hidden');
 }
 
 function filterProgramsByCategory(category, btn) {
@@ -1276,13 +1497,30 @@ function filterProgramsByCategory(category, btn) {
 
 function filterLandingPrograms(query) {
   const q = (query || '').toLowerCase().trim();
-  const cards = document.querySelectorAll('.program-card');
-  cards.forEach(card => {
+  let matchedPrograms = 0;
+  document.querySelectorAll('.program-card').forEach(card => {
     const hay = (card.getAttribute('data-search') || '') + ' ' + (card.textContent || '');
-    card.style.display = (!q || hay.toLowerCase().includes(q)) ? '' : 'none';
+    const show = !q || hay.toLowerCase().includes(q);
+    card.style.display = show ? '' : 'none';
+    if (show) matchedPrograms++;
   });
+
+  let matchedNotices = 0;
+  const noticeCards = document.querySelectorAll('.notice-call-card');
+  noticeCards.forEach(card => {
+    const hay = (card.getAttribute('data-search') || '') + ' ' + (card.textContent || '');
+    const show = !q || hay.toLowerCase().includes(q);
+    card.style.display = show ? '' : 'none';
+    if (show) matchedNotices++;
+  });
+  const emptyNoticeEl = document.getElementById('landingNoticeSearchEmpty');
+  if (emptyNoticeEl) {
+    emptyNoticeEl.classList.toggle('hidden', !(q && noticeCards.length > 0 && matchedNotices === 0));
+  }
+
   if (q.length >= 2) {
-    const target = document.getElementById('academic-programs');
+    const targetId = (matchedPrograms === 0 && matchedNotices > 0) ? 'news-events' : 'academic-programs';
+    const target = document.getElementById(targetId);
     if (target) {
       const rect = target.getBoundingClientRect();
       if (rect.top > window.innerHeight || rect.bottom < 0) {

@@ -31,6 +31,8 @@ $request_dorm      = isset($_POST['request_dormitory']) && $_POST['request_dormi
 $dorm_note         = trim($_POST['dormitory_note'] ?? '');
 $password          = $_POST['password'] ?? '';
 $confirm_password  = $_POST['confirm_password'] ?? '';
+$academic_term_id  = intval($_POST['academic_term_id'] ?? 0);
+$degree_level      = trim((string)($_POST['degree_level'] ?? ''));
 $skills_raw        = $_POST['skills'] ?? '[]'; // JSON array or comma separated
 $festivals_raw     = $_POST['festivals'] ?? '[]';
 
@@ -70,6 +72,29 @@ if ($password !== $confirm_password) {
     exit;
 }
 
+// ۲-ب. اعتبارسنجی فصل/ترم تحصیلی و مقطع انتخابی (از جدول academic_terms)
+if (!in_array($degree_level, ['کاردانی', 'کارشناسی'], true)) {
+    echo json_encode([
+        'status' => 'error',
+        'message' => 'لطفاً مقطع تحصیلی (کاردانی یا کارشناسی) را انتخاب نمایید.'
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+$stmtTerm = $pdo->prepare("SELECT `id`, `term_code`, `title` FROM `academic_terms` WHERE `id` = ? AND `is_active` = 1 LIMIT 1");
+$stmtTerm->execute([$academic_term_id]);
+$selectedTermRow = $stmtTerm->fetch(PDO::FETCH_ASSOC);
+if (!$selectedTermRow) {
+    echo json_encode([
+        'status' => 'error',
+        'message' => 'ترم تحصیلی انتخاب‌شده معتبر یا فعال نیست. لطفاً فصل تحصیلی خود را مجدداً انتخاب کنید.'
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+$verified_term_id    = (int)$selectedTermRow['id'];
+$verified_term_code  = (string)$selectedTermRow['term_code'];
+$verified_term_title = (string)$selectedTermRow['title'];
+
 // ۳. پردازش آپلود عکس در صورت ارسال
 $photo_path = null;
 if (isset($_FILES['photo']) && $_FILES['photo']['error'] === UPLOAD_ERR_OK) {
@@ -98,14 +123,16 @@ try {
     $sqlStudent = "INSERT INTO `students` (
         `national_id`, `student_id`, `full_name`, `mobile`, `campus`, `field_of_study`, 
         `study_shift`, `province`, `city`, `is_foreign_student`, `foreign_student_code`, 
-        `residential_address`, `request_dormitory`, `dormitory_note`, `photo_path`, `password_hash`
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        `residential_address`, `request_dormitory`, `dormitory_note`, `photo_path`, `password_hash`,
+        `academic_term_id`, `academic_term_code`, `academic_term_title`, `degree_level`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     
     $stmtStudent = $pdo->prepare($sqlStudent);
     $stmtStudent->execute([
         $national_id, $student_id, $full_name, $mobile, $campus, $field_of_study,
         $study_shift, $province, $city, $is_foreign, $foreign_code,
-        $address, $request_dorm, $dorm_note, $photo_path, $password_hash
+        $address, $request_dorm, $dorm_note, $photo_path, $password_hash,
+        $verified_term_id, $verified_term_code, $verified_term_title, $degree_level
     ]);
 
     // ب) درج مهارت‌ها در جدول student_skills

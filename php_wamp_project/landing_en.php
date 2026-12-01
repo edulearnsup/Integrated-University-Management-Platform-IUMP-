@@ -687,30 +687,131 @@
     </div>
     <div class="lg:col-span-4 bg-surface-container p-6 rounded-xl shadow-sm flex flex-col justify-between">
       <div>
-        <div class="flex items-center gap-2 mb-4 text-primary">
-          <span class="material-symbols-outlined text-secondary text-[24px]">campaign</span>
-          <h3 class="font-title-lg text-title-lg font-semibold">Campus Notices &amp; Bulletin</h3>
+        <?php
+        $enNoticeCalls = is_array($landingFestivalCalls ?? null) ? $landingFestivalCalls : [];
+        $enCatTagMap = [
+            'all'        => ['label' => 'General Notice', 'cls' => 'bg-primary-fixed text-on-primary-fixed'],
+            'general'    => ['label' => 'General Notice', 'cls' => 'bg-primary-fixed text-on-primary-fixed'],
+            'sports'     => ['label' => 'Sports', 'cls' => 'bg-emerald-100 text-emerald-800'],
+            'technical'  => ['label' => 'Technical & Inventions', 'cls' => 'bg-blue-100 text-blue-800'],
+            'robotics'   => ['label' => 'Robotics & AI', 'cls' => 'bg-cyan-100 text-cyan-800'],
+            'cultural'   => ['label' => 'Cultural & Arts', 'cls' => 'bg-rose-100 text-rose-800'],
+            'religious'  => ['label' => 'Religious & Quranic', 'cls' => 'bg-amber-100 text-amber-800'],
+            'skillBased' => ['label' => 'Skill-Based', 'cls' => 'bg-indigo-100 text-indigo-800'],
+        ];
+        $enStatusTagMap = [
+            'active'   => ['label' => 'Active', 'cls' => 'bg-emerald-100 text-emerald-800'],
+            'upcoming' => ['label' => 'Upcoming', 'cls' => 'bg-amber-100 text-amber-800'],
+            'expired'  => ['label' => 'Closed', 'cls' => 'bg-slate-100 text-slate-600'],
+        ];
+        ?>
+        <div class="flex items-center justify-between gap-2 mb-4 text-primary">
+          <div class="flex items-center gap-2">
+            <span class="material-symbols-outlined text-secondary text-[24px]">campaign</span>
+            <h3 class="font-title-lg text-title-lg font-semibold">Campus Notices &amp; Bulletin</h3>
+          </div>
+          <?php if (!empty($enNoticeCalls)): ?>
+            <span class="px-2 py-0.5 rounded bg-surface-container-lowest text-primary font-label-sm text-label-sm font-semibold">
+              <?= count($enNoticeCalls) ?> Calls
+            </span>
+          <?php endif; ?>
         </div>
-        <div class="space-y-4">
-          <div class="p-4 bg-surface-container-lowest rounded-lg shadow-sm">
-            <span class="inline-block px-2 py-0.5 rounded bg-error-container text-on-error-container font-label-sm text-label-sm font-semibold mb-1">Registrar Notice</span>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary">Fall 2025 Course Add/Drop Closes</h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">Online course adjustments finalize at midnight Friday, April 4th.</p>
+
+        <?php if (empty($enNoticeCalls)): ?>
+          <div class="p-6 bg-surface-container-lowest rounded-lg shadow-sm text-center">
+            <span class="material-symbols-outlined text-outline text-[32px] mb-2">notifications_none</span>
+            <p class="font-body-sm text-body-sm text-on-surface-variant">
+              No active calls or announcements are currently published.
+            </p>
           </div>
-          <div class="p-4 bg-surface-container-lowest rounded-lg shadow-sm">
-            <span class="inline-block px-2 py-0.5 rounded bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm font-semibold mb-1">Advisory</span>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary">Bannister Library East Wing Renovation</h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">Quiet study corridors relocated to West Commons during spring break.</p>
+        <?php else: ?>
+          <div class="space-y-3 max-h-96 overflow-y-auto pr-0.5" id="landingNoticeBoardList">
+            <?php foreach ($enNoticeCalls as $call):
+              $catKey = (string)($call['_category'] ?? $call['target_category'] ?? 'all');
+              $catInfo = $enCatTagMap[$catKey] ?? $enCatTagMap['all'];
+              $statusKey = (string)($call['_status'] ?? 'active');
+              $statusInfo = $enStatusTagMap[$statusKey] ?? $enStatusTagMap['active'];
+              $teamName = trim((string)($call['target_sports_team'] ?? ''));
+              $skillName = trim((string)($call['target_skill'] ?? ''));
+              $callTitle = trim((string)($call['title'] ?? ''));
+              $callBody = trim((string)($call['_content'] ?? $call['content'] ?? $call['description'] ?? ''));
+              $callStart = trim((string)($call['_start_date'] ?? $call['start_date'] ?? ''));
+              $callDeadline = trim((string)($call['_deadline_date'] ?? $call['deadline_date'] ?? ''));
+              $callIssuer = trim((string)($call['_issued_by'] ?? $call['issued_by'] ?? ''));
+              $tagsForModal = [
+                  ['label' => $catInfo['label'], 'cls' => $catInfo['cls']],
+              ];
+              if ($teamName !== '') {
+                  $tagsForModal[] = ['label' => 'Team: ' . $teamName, 'cls' => 'bg-secondary-fixed text-on-secondary-fixed'];
+              }
+              if ($skillName !== '') {
+                  $tagsForModal[] = ['label' => 'Skill: ' . $skillName, 'cls' => 'bg-indigo-100 text-indigo-800'];
+              }
+              $tagsForModal[] = ['label' => $statusInfo['label'], 'cls' => $statusInfo['cls']];
+              $modalPayload = [
+                  'title' => $callTitle,
+                  'content' => $callBody,
+                  'start_date' => $callStart,
+                  'deadline_date' => $callDeadline,
+                  'issued_by' => $callIssuer,
+                  'tags' => $tagsForModal,
+              ];
+              $searchText = trim($callTitle . ' ' . $callBody . ' ' . $catInfo['label'] . ' ' . $teamName . ' ' . $skillName . ' ' . $statusInfo['label']);
+            ?>
+              <div
+                class="notice-call-card p-4 bg-surface-container-lowest rounded-lg shadow-sm hover:shadow-md transition-all cursor-pointer <?= $statusKey === 'expired' ? 'opacity-75' : '' ?>"
+                data-search="<?= htmlspecialchars($searchText, ENT_QUOTES, 'UTF-8') ?>"
+                data-call="<?= htmlspecialchars(json_encode($modalPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>"
+                onclick="openNoticeCallModal(this)"
+              >
+                <div class="flex flex-wrap items-center gap-1.5 mb-2">
+                  <span class="inline-block px-2 py-0.5 rounded font-label-sm text-label-sm font-semibold <?= $catInfo['cls'] ?>">
+                    <?= htmlspecialchars($catInfo['label'], ENT_QUOTES, 'UTF-8') ?>
+                  </span>
+                  <?php if ($teamName !== ''): ?>
+                    <span class="inline-block px-2 py-0.5 rounded bg-secondary-fixed text-on-secondary-fixed font-label-sm text-label-sm font-semibold">
+                      Team: <?= htmlspecialchars($teamName, ENT_QUOTES, 'UTF-8') ?>
+                    </span>
+                  <?php endif; ?>
+                  <?php if ($skillName !== ''): ?>
+                    <span class="inline-block px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-label-sm text-label-sm font-semibold">
+                      Skill: <?= htmlspecialchars($skillName, ENT_QUOTES, 'UTF-8') ?>
+                    </span>
+                  <?php endif; ?>
+                  <span class="inline-block px-2 py-0.5 rounded font-label-sm text-label-sm font-semibold <?= $statusInfo['cls'] ?>">
+                    <?= htmlspecialchars($statusInfo['label'], ENT_QUOTES, 'UTF-8') ?>
+                  </span>
+                </div>
+                <h4 class="font-title-lg text-body-md font-semibold text-primary leading-snug">
+                  <?= htmlspecialchars($callTitle, ENT_QUOTES, 'UTF-8') ?>
+                </h4>
+                <?php if ($callBody !== ''): ?>
+                  <p class="font-body-sm text-body-sm text-on-surface-variant mt-1 line-clamp-2">
+                    <?= htmlspecialchars($callBody, ENT_QUOTES, 'UTF-8') ?>
+                  </p>
+                <?php endif; ?>
+                <div class="mt-2.5 pt-2 border-t border-surface-variant/40 flex items-center justify-between gap-2 text-label-sm font-label-sm text-outline">
+                  <span>
+                    <?php if ($statusKey === 'upcoming' && $callStart !== ''): ?>
+                      Starts: <?= htmlspecialchars($callStart, ENT_QUOTES, 'UTF-8') ?>
+                    <?php elseif ($callDeadline !== ''): ?>
+                      Deadline: <?= htmlspecialchars($callDeadline, ENT_QUOTES, 'UTF-8') ?>
+                    <?php elseif ($callIssuer !== ''): ?>
+                      <?= htmlspecialchars($callIssuer, ENT_QUOTES, 'UTF-8') ?>
+                    <?php endif; ?>
+                  </span>
+                  <span class="text-primary font-semibold">Details</span>
+                </div>
+              </div>
+            <?php endforeach; ?>
           </div>
-          <div class="p-4 bg-surface-container-lowest rounded-lg shadow-sm">
-            <span class="inline-block px-2 py-0.5 rounded bg-primary-fixed text-on-primary-fixed font-label-sm text-label-sm font-semibold mb-1">Health &amp; Wellness</span>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary">Spring Wellness Fair in Quad</h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">Complimentary checkups, stress dogs, and mindfulness clinics.</p>
-          </div>
-        </div>
+          <p id="landingNoticeSearchEmpty" class="hidden p-4 bg-surface-container-lowest rounded-lg text-center font-body-sm text-body-sm text-on-surface-variant">
+            No matching calls found for your search.
+          </p>
+        <?php endif; ?>
       </div>
-      <a class="inline-flex items-center justify-between text-body-sm font-body-sm font-semibold text-primary hover:text-secondary mt-6 pt-4 border-t border-surface-variant/50" href="<?= htmlspecialchars($portalUrl) ?>">
-        <span>View All Official Bulletins</span>
+      <a class="inline-flex items-center justify-between text-body-sm font-body-sm font-semibold text-primary hover:text-secondary mt-6 pt-4 border-t border-surface-variant/50" href="bulletins.php?type=call">
+        <span>Show More Official Calls</span>
         <span class="material-symbols-outlined text-[18px]">arrow_forward</span>
       </a>
     </div>
@@ -779,51 +880,93 @@
           </a>
         </div>
       </div>
-      <div class="lg:col-span-5 bg-surface-container-lowest p-8 rounded-xl shadow-sm">
-        <div class="flex items-center justify-between pb-6 mb-6 border-b border-surface-variant/40">
-          <div class="flex items-center gap-3">
-            <span class="material-symbols-outlined text-secondary text-[26px]">library_books</span>
-            <h3 class="font-headline-sm text-headline-sm text-primary">High-Impact Papers</h3>
+      <div class="lg:col-span-5 bg-surface-container-lowest p-8 rounded-xl shadow-sm flex flex-col justify-between">
+        <?php
+        $enAchievements = array_slice(is_array($landingAchievements ?? null) ? $landingAchievements : [], 0, 3);
+        $enAchCatMap = function_exists('samad_landing_category_maps') ? samad_landing_category_maps('en') : [];
+        ?>
+        <div>
+          <div class="flex items-center justify-between pb-6 mb-6 border-b border-surface-variant/40">
+            <div class="flex items-center gap-3">
+              <span class="material-symbols-outlined text-secondary text-[26px]">library_books</span>
+              <h3 class="font-headline-sm text-headline-sm text-primary">Selected Achievements</h3>
+            </div>
+            <span class="font-label-sm text-label-sm text-on-surface-variant font-medium">Campus Highlights</span>
           </div>
-          <span class="font-label-sm text-label-sm text-on-surface-variant font-medium">Q1 2025 Repository</span>
+
+          <?php if (empty($enAchievements)): ?>
+            <div class="py-10 px-4 text-center rounded-lg bg-surface-container-low">
+              <span class="material-symbols-outlined text-outline text-[32px] mb-2">workspace_premium</span>
+              <p class="font-body-sm text-body-sm text-on-surface-variant">
+                No achievements have been published yet.
+              </p>
+            </div>
+          <?php else: ?>
+            <div class="space-y-6">
+              <?php foreach ($enAchievements as $idx => $ach):
+                $achCatKey = (string)($ach['_category'] ?? $ach['target_category'] ?? 'all');
+                $achCatInfo = $enAchCatMap[$achCatKey] ?? ['label' => 'Achievement', 'cls' => 'bg-surface-container text-primary'];
+                $achDateLabel = function_exists('samad_landing_format_calendar_range')
+                    ? samad_landing_format_calendar_range($ach['_start_date'] ?? '', $ach['_deadline_date'] ?? '', 'en')
+                    : (string)($ach['_deadline_date'] ?? '');
+                $achTitle = trim((string)($ach['title'] ?? ''));
+                $achBody = trim((string)($ach['_content'] ?? ''));
+                $achDomain = trim((string)($ach['target_skill'] ?? ''));
+                $achIssuer = trim((string)($ach['_issued_by'] ?? ''));
+                $achPinned = !empty($ach['_is_pinned']);
+                $achTags = [['label' => $achCatInfo['label'], 'cls' => $achCatInfo['cls']]];
+                if ($achPinned) {
+                    $achTags[] = ['label' => 'Pinned', 'cls' => 'bg-amber-100 text-amber-800'];
+                }
+                if ($achDomain !== '') {
+                    $achTags[] = ['label' => 'Domain: ' . $achDomain, 'cls' => 'bg-indigo-100 text-indigo-800'];
+                }
+                $achPayload = [
+                    'title' => $achTitle,
+                    'content' => $achBody,
+                    'start_date' => $ach['_start_date'] ?? '',
+                    'deadline_date' => $ach['_deadline_date'] ?? '',
+                    'issued_by' => $achIssuer,
+                    'domain' => $achDomain,
+                    'tags' => $achTags,
+                ];
+                $isLastAch = ($idx === count($enAchievements) - 1);
+              ?>
+                <div class="<?= $isLastAch ? '' : 'pb-6 border-b border-surface-variant/40' ?> cursor-pointer" data-call="<?= htmlspecialchars(json_encode($achPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>" onclick="openNoticeCallModal(this)">
+                  <div class="flex flex-wrap items-center gap-2 mb-1.5 text-label-sm font-label-sm">
+                    <span class="px-2 py-0.5 rounded font-semibold <?= $achCatInfo['cls'] ?>">
+                      <?= htmlspecialchars($achCatInfo['label'], ENT_QUOTES, 'UTF-8') ?>
+                    </span>
+                    <?php if ($achPinned): ?>
+                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                        <span>📌</span>
+                        <span>Pinned</span>
+                      </span>
+                    <?php endif; ?>
+                    <?php if ($achDateLabel !== ''): ?>
+                      <span class="text-outline"><?= htmlspecialchars($achDateLabel, ENT_QUOTES, 'UTF-8') ?></span>
+                    <?php endif; ?>
+                  </div>
+                  <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary leading-snug">
+                    <?= htmlspecialchars($achTitle, ENT_QUOTES, 'UTF-8') ?>
+                  </h4>
+                  <?php if ($achBody !== ''): ?>
+                    <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5 line-clamp-2">
+                      <?= htmlspecialchars($achBody, ENT_QUOTES, 'UTF-8') ?>
+                    </p>
+                  <?php endif; ?>
+                  <?php if ($achDomain !== ''): ?>
+                    <div class="mt-2 text-label-sm font-label-sm text-secondary font-medium">
+                      Domain: <?= htmlspecialchars($achDomain, ENT_QUOTES, 'UTF-8') ?>
+                    </div>
+                  <?php endif; ?>
+                </div>
+              <?php endforeach; ?>
+            </div>
+          <?php endif; ?>
         </div>
-        <div class="space-y-6">
-          <div class="pb-6 border-b border-surface-variant/40">
-            <div class="flex items-center gap-2 mb-1">
-              <span class="font-label-sm text-label-sm px-2 py-0.5 rounded bg-surface-container font-semibold text-primary">Nature Nanotechnology</span>
-              <span class="font-label-sm text-label-sm text-outline">Feb 2025</span>
-            </div>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary cursor-pointer leading-snug">
-              Room-Temperature Topological Superconductivity in Twisted Bilayer Chalcogenides
-            </h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">Lead: Prof. K. Arisawa, Department of Applied Physics</p>
-            <div class="mt-2 text-label-sm font-label-sm text-secondary font-medium">DOI: 10.1038/s41565-025-01824-x</div>
-          </div>
-          <div class="pb-6 border-b border-surface-variant/40">
-            <div class="flex items-center gap-2 mb-1">
-              <span class="font-label-sm text-label-sm px-2 py-0.5 rounded bg-surface-container font-semibold text-primary">Science</span>
-              <span class="font-label-sm text-label-sm text-outline">Jan 2025</span>
-            </div>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary cursor-pointer leading-snug">
-              Enzymatic Hydrolysis Cascade for Rapid Circular Depolymerization of PET Plastics
-            </h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">Lead: Dr. Marcus Vance &amp; Prof. Elena Thorne</p>
-            <div class="mt-2 text-label-sm font-label-sm text-secondary font-medium">DOI: 10.1126/science.adg8841</div>
-          </div>
-          <div>
-            <div class="flex items-center gap-2 mb-1">
-              <span class="font-label-sm text-label-sm px-2 py-0.5 rounded bg-surface-container font-semibold text-primary">Physical Review Letters</span>
-              <span class="font-label-sm text-label-sm text-outline">Dec 2024</span>
-            </div>
-            <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary cursor-pointer leading-snug">
-              Verification of Non-Abelian Anyon Braiding in Solid-State Surface Trap Quantum Registers
-            </h4>
-            <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">Lead: Quantum Computing Core Research Initiative</p>
-            <div class="mt-2 text-label-sm font-label-sm text-secondary font-medium">DOI: 10.1103/PhysRevLett.134.020501</div>
-          </div>
-        </div>
-        <a class="mt-6 inline-flex items-center gap-2 font-title-lg text-body-sm text-primary font-semibold hover:text-secondary" href="<?= htmlspecialchars($portalUrl) ?>">
-          <span>Browse All Faculty Publications (2,400+)</span>
+        <a class="mt-6 pt-4 border-t border-surface-variant/40 inline-flex items-center justify-between font-title-lg text-body-sm text-primary font-semibold hover:text-secondary" href="bulletins.php?type=achievement">
+          <span>Show More Achievements</span>
           <span class="material-symbols-outlined text-[16px]">arrow_forward</span>
         </a>
       </div>
@@ -926,79 +1069,102 @@
   <div class="max-w-7xl mx-auto px-6 lg:px-12">
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-12">
       <div class="lg:col-span-7">
-        <div class="inline-flex items-center gap-2 mb-2">
-          <span class="w-8 h-[2px] bg-secondary"></span>
-          <span class="font-label-md text-label-md text-secondary tracking-widest uppercase font-semibold">Public Colloquia &amp; Culture</span>
+        <?php
+        $enUpcomingEvents = array_slice(is_array($landingUpcomingEvents ?? null) ? $landingUpcomingEvents : [], 0, 3);
+        $enCalendarItems = array_slice(is_array($landingCalendarItems ?? null) ? $landingCalendarItems : [], 0, 4);
+        $enEventCatMap = function_exists('samad_landing_category_maps') ? samad_landing_category_maps('en') : [];
+        ?>
+        <div class="flex flex-wrap items-end justify-between gap-4 mb-8">
+          <div>
+            <div class="inline-flex items-center gap-2 mb-2">
+              <span class="w-8 h-[2px] bg-secondary"></span>
+              <span class="font-label-md text-label-md text-secondary tracking-widest uppercase font-semibold">Public Colloquia &amp; Culture</span>
+            </div>
+            <h2 class="font-headline-lg text-headline-lg text-primary">Upcoming Events</h2>
+          </div>
+          <a class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1" href="bulletins.php?type=event">
+            <span>Show More Events</span>
+            <span class="material-symbols-outlined text-[16px]">arrow_forward</span>
+          </a>
         </div>
-        <h2 class="font-headline-lg text-headline-lg text-primary mb-8">Upcoming Events</h2>
-        <div class="space-y-4">
-          <div class="p-6 rounded-xl bg-surface-container-lowest shadow-sm hover:shadow-md transition-all flex items-start gap-6">
-            <div class="flex flex-col items-center justify-center w-16 h-18 bg-surface-container rounded-lg p-2 flex-shrink-0 text-center">
-              <span class="font-label-sm text-label-sm text-secondary font-bold uppercase tracking-wider">APR</span>
-              <span class="font-headline-md text-headline-md font-semibold text-primary leading-none mt-1">04</span>
-            </div>
-            <div class="flex-1">
-              <div class="flex items-center gap-2 text-label-sm font-label-sm text-outline mb-1">
-                <span class="material-symbols-outlined text-[14px]">schedule</span>
-                <span>5:30 PM – 7:30 PM EST • McCandless Auditorium</span>
-              </div>
-              <h3 class="font-title-lg text-title-lg text-primary hover:text-secondary cursor-pointer leading-snug">Annual Turing Memorial Lecture in Artificial Intelligence</h3>
-              <p class="font-body-sm text-body-sm text-on-surface-variant mt-2 leading-relaxed">
-                Keynote Address: “Beyond Next-Token Prediction: Reasoning Models and Neuromorphic Substrates” by Dr. Hiroshi Sato.
-              </p>
-              <div class="mt-3 flex items-center gap-4">
-                <a class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1" href="<?= htmlspecialchars($portalUrl) ?>">
-                  <span>Reserve Seat (Free)</span>
-                  <span class="material-symbols-outlined text-[16px]">arrow_forward</span>
-                </a>
-              </div>
-            </div>
+
+        <?php if (empty($enUpcomingEvents)): ?>
+          <div class="p-8 rounded-xl bg-surface-container-lowest shadow-sm text-center">
+            <span class="material-symbols-outlined text-outline text-[36px] mb-2">event_busy</span>
+            <p class="font-body-md text-body-md text-on-surface-variant">
+              No upcoming events have been scheduled yet.
+            </p>
           </div>
-          <div class="p-6 rounded-xl bg-surface-container-lowest shadow-sm hover:shadow-md transition-all flex items-start gap-6">
-            <div class="flex flex-col items-center justify-center w-16 h-18 bg-surface-container rounded-lg p-2 flex-shrink-0 text-center">
-              <span class="font-label-sm text-label-sm text-secondary font-bold uppercase tracking-wider">APR</span>
-              <span class="font-headline-md text-headline-md font-semibold text-primary leading-none mt-1">11</span>
-            </div>
-            <div class="flex-1">
-              <div class="flex items-center gap-2 text-label-sm font-label-sm text-outline mb-1">
-                <span class="material-symbols-outlined text-[14px]">schedule</span>
-                <span>9:00 AM – 4:00 PM EST • Center for Global Affairs</span>
+        <?php else: ?>
+          <div class="space-y-4">
+            <?php foreach ($enUpcomingEvents as $ev):
+              $evParts = $ev['_start_parts'] ?? [];
+              $evMonth = ($evParts['month_en'] ?? '') !== '' ? $evParts['month_en'] : 'EVT';
+              $evDay = ($evParts['day_str'] ?? '') !== '' ? $evParts['day_str'] : '--';
+              $evLoc = trim((string)($ev['_event_location'] ?? ''));
+              $evTitle = trim((string)($ev['title'] ?? ''));
+              $evBody = trim((string)($ev['_content'] ?? ''));
+              $evPinned = !empty($ev['_is_pinned']);
+              $evCatKey = (string)($ev['_category'] ?? 'all');
+              $evCatInfo = $enEventCatMap[$evCatKey] ?? ['label' => 'Campus Event', 'cls' => 'bg-primary-fixed text-on-primary-fixed'];
+              $evTags = [['label' => $evCatInfo['label'], 'cls' => $evCatInfo['cls']]];
+              if ($evPinned) {
+                  $evTags[] = ['label' => 'Pinned', 'cls' => 'bg-amber-100 text-amber-800'];
+              }
+              $evPayload = [
+                  'title' => $evTitle,
+                  'content' => $evBody,
+                  'start_date' => $ev['_start_date'] ?? '',
+                  'deadline_date' => $ev['_deadline_date'] ?? '',
+                  'issued_by' => $ev['_issued_by'] ?? '',
+                  'event_location' => $evLoc,
+                  'tags' => $evTags,
+              ];
+            ?>
+              <div class="p-6 rounded-xl bg-surface-container-lowest shadow-sm hover:shadow-md transition-all flex items-start gap-6 cursor-pointer" data-call="<?= htmlspecialchars(json_encode($evPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>" onclick="openNoticeCallModal(this)">
+                <div class="flex flex-col items-center justify-center w-16 h-18 bg-surface-container rounded-lg p-2 flex-shrink-0 text-center">
+                  <span class="font-label-sm text-label-sm text-secondary font-bold uppercase tracking-wider"><?= htmlspecialchars($evMonth, ENT_QUOTES, 'UTF-8') ?></span>
+                  <span class="font-headline-md text-headline-md font-semibold text-primary leading-none mt-1"><?= htmlspecialchars($evDay, ENT_QUOTES, 'UTF-8') ?></span>
+                </div>
+                <div class="flex-1">
+                  <div class="flex flex-wrap items-center gap-2 text-label-sm font-label-sm text-outline mb-1">
+                    <?php if ($evPinned): ?>
+                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                        <span>📌</span>
+                        <span>Pinned</span>
+                      </span>
+                    <?php endif; ?>
+                    <?php if ($evLoc !== ''): ?>
+                      <span class="inline-flex items-center gap-1">
+                        <span class="material-symbols-outlined text-[14px]">schedule</span>
+                        <span><?= htmlspecialchars($evLoc, ENT_QUOTES, 'UTF-8') ?></span>
+                      </span>
+                    <?php elseif (!empty($ev['_start_date'])): ?>
+                      <span class="inline-flex items-center gap-1">
+                        <span class="material-symbols-outlined text-[14px]">calendar_today</span>
+                        <span><?= htmlspecialchars($ev['_start_date'], ENT_QUOTES, 'UTF-8') ?></span>
+                      </span>
+                    <?php endif; ?>
+                  </div>
+                  <h3 class="font-title-lg text-title-lg text-primary hover:text-secondary leading-snug">
+                    <?= htmlspecialchars($evTitle, ENT_QUOTES, 'UTF-8') ?>
+                  </h3>
+                  <?php if ($evBody !== ''): ?>
+                    <p class="font-body-sm text-body-sm text-on-surface-variant mt-2 leading-relaxed line-clamp-2">
+                      <?= htmlspecialchars($evBody, ENT_QUOTES, 'UTF-8') ?>
+                    </p>
+                  <?php endif; ?>
+                  <div class="mt-3 flex items-center gap-4">
+                    <span class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1">
+                      <span>Event Details</span>
+                      <span class="material-symbols-outlined text-[16px]">arrow_forward</span>
+                    </span>
+                  </div>
+                </div>
               </div>
-              <h3 class="font-title-lg text-title-lg text-primary hover:text-secondary cursor-pointer leading-snug">International Climate Resilience Symposium 2025</h3>
-              <p class="font-body-sm text-body-sm text-on-surface-variant mt-2 leading-relaxed">
-                Convening world delegates, environmental hydrologists, and municipal leaders to discuss coastal flood prevention.
-              </p>
-              <div class="mt-3 flex items-center gap-4">
-                <a class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1" href="<?= htmlspecialchars($portalUrl) ?>">
-                  <span>View Conference Agenda</span>
-                  <span class="material-symbols-outlined text-[16px]">arrow_forward</span>
-                </a>
-              </div>
-            </div>
+            <?php endforeach; ?>
           </div>
-          <div class="p-6 rounded-xl bg-surface-container-lowest shadow-sm hover:shadow-md transition-all flex items-start gap-6">
-            <div class="flex flex-col items-center justify-center w-16 h-18 bg-surface-container rounded-lg p-2 flex-shrink-0 text-center">
-              <span class="font-label-sm text-label-sm text-secondary font-bold uppercase tracking-wider">APR</span>
-              <span class="font-headline-md text-headline-md font-semibold text-primary leading-none mt-1">18</span>
-            </div>
-            <div class="flex-1">
-              <div class="flex items-center gap-2 text-label-sm font-label-sm text-outline mb-1">
-                <span class="material-symbols-outlined text-[14px]">schedule</span>
-                <span>8:00 PM – 10:15 PM EST • Symphony Hall</span>
-              </div>
-              <h3 class="font-title-lg text-title-lg text-primary hover:text-secondary cursor-pointer leading-snug">Spring Symphony Orchestra Gala: Mahler’s Symphony No. 2</h3>
-              <p class="font-body-sm text-body-sm text-on-surface-variant mt-2 leading-relaxed">
-                Conducted by Maestro Julian Vance featuring the 120-voice Aethelgard University Chorale.
-              </p>
-              <div class="mt-3 flex items-center gap-4">
-                <a class="font-title-lg text-body-sm text-primary font-semibold hover:text-secondary inline-flex items-center gap-1" href="<?= htmlspecialchars($portalUrl) ?>">
-                  <span>Box Office Tickets</span>
-                  <span class="material-symbols-outlined text-[16px]">arrow_forward</span>
-                </a>
-              </div>
-            </div>
-          </div>
-        </div>
+        <?php endif; ?>
       </div>
       <div class="lg:col-span-5 bg-surface-container-lowest p-8 rounded-xl shadow-sm flex flex-col justify-between">
         <div>
@@ -1007,41 +1173,49 @@
               <span class="material-symbols-outlined text-secondary text-[26px]">event_note</span>
               <h3 class="font-headline-sm text-headline-sm text-primary">Academic Calendar</h3>
             </div>
-            <span class="font-label-sm text-label-sm text-secondary font-bold uppercase">Spring &amp; Fall 2025</span>
+            <span class="font-label-sm text-label-sm text-secondary font-bold uppercase">Official Dates</span>
           </div>
-          <div class="space-y-6">
-            <div class="flex items-start gap-4">
-              <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">APR 15</div>
-              <div>
-                <h4 class="font-title-lg text-body-md font-semibold text-primary">Priority Deadline: Graduate Fall Admission</h4>
-                <p class="font-body-sm text-body-sm text-on-surface-variant">Ph.D. and Master of Science departmental fellowship consideration cutoff.</p>
-              </div>
+          <?php if (empty($enCalendarItems)): ?>
+            <div class="py-10 px-4 text-center rounded-lg bg-surface-container-low">
+              <span class="material-symbols-outlined text-outline text-[32px] mb-2">calendar_month</span>
+              <p class="font-body-sm text-body-sm text-on-surface-variant">
+                No academic calendar entries have been published yet.
+              </p>
             </div>
-            <div class="flex items-start gap-4">
-              <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">MAY 02</div>
-              <div>
-                <h4 class="font-title-lg text-body-md font-semibold text-primary">Final Course Drop Deadline</h4>
-                <p class="font-body-sm text-body-sm text-on-surface-variant">Last official day to withdraw from Spring undergraduate courses with 'W' notation.</p>
-              </div>
+          <?php else: ?>
+            <div class="space-y-6">
+              <?php foreach ($enCalendarItems as $cal):
+                $calDateChip = function_exists('samad_landing_format_calendar_range')
+                    ? samad_landing_format_calendar_range($cal['_start_date'] ?? '', $cal['_deadline_date'] ?? '', 'en')
+                    : (string)($cal['_deadline_date'] ?? '');
+                $calTitle = trim((string)($cal['title'] ?? ''));
+                $calBody = trim((string)($cal['_content'] ?? ''));
+                $calPayload = [
+                    'title' => $calTitle,
+                    'content' => $calBody,
+                    'start_date' => $cal['_start_date'] ?? '',
+                    'deadline_date' => $cal['_deadline_date'] ?? '',
+                    'issued_by' => $cal['_issued_by'] ?? '',
+                    'tags' => [['label' => 'Academic Calendar', 'cls' => 'bg-primary-fixed text-on-primary-fixed']],
+                ];
+              ?>
+                <div class="flex items-start gap-4 cursor-pointer" data-call="<?= htmlspecialchars(json_encode($calPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>" onclick="openNoticeCallModal(this)">
+                  <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">
+                    <?= htmlspecialchars($calDateChip !== '' ? $calDateChip : 'Date', ENT_QUOTES, 'UTF-8') ?>
+                  </div>
+                  <div>
+                    <h4 class="font-title-lg text-body-md font-semibold text-primary hover:text-secondary"><?= htmlspecialchars($calTitle, ENT_QUOTES, 'UTF-8') ?></h4>
+                    <?php if ($calBody !== ''): ?>
+                      <p class="font-body-sm text-body-sm text-on-surface-variant line-clamp-2"><?= htmlspecialchars($calBody, ENT_QUOTES, 'UTF-8') ?></p>
+                    <?php endif; ?>
+                  </div>
+                </div>
+              <?php endforeach; ?>
             </div>
-            <div class="flex items-start gap-4">
-              <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">MAY 19–27</div>
-              <div>
-                <h4 class="font-title-lg text-body-md font-semibold text-primary">Spring Final Examination Period</h4>
-                <p class="font-body-sm text-body-sm text-on-surface-variant">Proctored in-person examinations across all university lecture theaters.</p>
-              </div>
-            </div>
-            <div class="flex items-start gap-4">
-              <div class="p-2 rounded bg-surface-container text-primary font-bold text-label-sm font-label-sm whitespace-nowrap">JUN 06</div>
-              <div>
-                <h4 class="font-title-lg text-body-md font-semibold text-primary">131st University Commencement</h4>
-                <p class="font-body-sm text-body-sm text-on-surface-variant">Conferral of undergraduate and doctoral degrees on the Historic Quadrangle.</p>
-              </div>
-            </div>
-          </div>
+          <?php endif; ?>
         </div>
-        <a class="mt-8 p-3 rounded bg-surface-container hover:bg-surface-variant text-primary text-center font-title-lg text-body-sm font-semibold transition-colors" href="<?= htmlspecialchars($portalUrl) ?>">
-          Open 2025–2026 Academic Portal
+        <a class="mt-8 p-3 rounded bg-surface-container hover:bg-surface-variant text-primary text-center font-title-lg text-body-sm font-semibold transition-colors" href="bulletins.php?type=calendar">
+          Show More Academic Calendar
         </a>
       </div>
     </div>
@@ -1227,27 +1401,28 @@
   </div>
 </footer>
 
-<!-- Quick Role Login Bar for Senior Manager -->
-<div class="sticky bottom-0 z-40 bg-primary-container/95 backdrop-blur-md border-t border-secondary/30 text-on-primary px-4 py-2.5 shadow-2xl">
-  <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
-    <div class="flex items-center gap-2 text-label-md font-semibold text-secondary-fixed">
-      <span class="material-symbols-outlined text-[18px]">bolt</span>
-      <span>Senior Manager Quick Access:</span>
+<!-- End Main Portal Footer -->
+
+<!-- Notice Detail Modal -->
+<div id="noticeCallModal" class="hidden fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" onclick="if (event.target === this) closeNoticeCallModal();">
+  <div class="bg-surface-container-lowest rounded-2xl shadow-2xl max-w-lg w-full p-6 space-y-4">
+    <div class="flex items-start justify-between gap-3 border-b border-surface-variant/50 pb-3">
+      <div class="space-y-2">
+        <div id="noticeModalTags" class="flex flex-wrap items-center gap-1.5"></div>
+        <h3 id="noticeModalTitle" class="font-title-lg text-title-lg text-primary font-bold leading-snug"></h3>
+      </div>
+      <button type="button" onclick="closeNoticeCallModal()" aria-label="Close" class="w-8 h-8 rounded-full bg-surface-container text-on-surface-variant hover:text-primary flex items-center justify-center cursor-pointer shrink-0">
+        <span class="material-symbols-outlined text-[18px]">close</span>
+      </button>
     </div>
-    <div class="flex flex-wrap items-center gap-2">
-      <form method="POST" action="login.php" class="inline">
-        <input type="hidden" name="username" value="Admin">
-        <input type="hidden" name="password" value="Admin@12345">
-        <input type="hidden" name="captcha" value="8452">
-        <button type="submit" class="px-3 py-1.5 rounded bg-secondary text-on-secondary hover:bg-secondary-container hover:text-on-secondary-container text-label-sm font-bold transition-colors cursor-pointer">
-          Senior Manager (Admin)
-        </button>
-      </form>
-      <a href="login.php" class="px-3 py-1.5 rounded bg-surface-container-lowest/15 hover:bg-surface-container-lowest/25 text-on-primary text-label-sm font-bold transition-colors">
-        Portal Sign In
-      </a>
-      <a href="register.php" class="px-3 py-1.5 rounded border border-secondary-fixed/40 text-secondary-fixed hover:bg-secondary-fixed hover:text-on-secondary-fixed text-label-sm font-bold transition-colors">
-        New Registration
+    <p id="noticeModalBody" class="font-body-sm text-body-sm text-on-surface leading-relaxed whitespace-pre-line max-h-60 overflow-y-auto"></p>
+    <div id="noticeModalMeta" class="pt-3 border-t border-surface-variant/50 flex flex-wrap items-center justify-between gap-2 text-label-sm font-label-sm text-on-surface-variant"></div>
+    <div class="flex items-center justify-end gap-2 pt-2">
+      <button type="button" onclick="closeNoticeCallModal()" class="px-4 py-2 rounded bg-surface-container text-on-surface text-label-md font-semibold cursor-pointer hover:bg-surface-variant transition-colors">
+        Close
+      </button>
+      <a href="<?= htmlspecialchars($portalUrl ?? 'login.php') ?>" class="px-4 py-2 rounded bg-primary text-on-primary text-label-md font-semibold hover:bg-primary-container transition-colors">
+        Open Portal
       </a>
     </div>
   </div>
@@ -1257,6 +1432,52 @@
 function toggleMobileDrawer() {
   const drawer = document.getElementById('mobileNavDrawer');
   if (drawer) drawer.classList.toggle('hidden');
+}
+
+function openNoticeCallModal(el) {
+  if (!el) return;
+  let data = null;
+  try {
+    data = JSON.parse(el.getAttribute('data-call') || '{}');
+  } catch (e) {
+    return;
+  }
+  const modal = document.getElementById('noticeCallModal');
+  const tagsBox = document.getElementById('noticeModalTags');
+  const titleEl = document.getElementById('noticeModalTitle');
+  const bodyEl = document.getElementById('noticeModalBody');
+  const metaEl = document.getElementById('noticeModalMeta');
+  if (!modal || !tagsBox || !titleEl || !bodyEl || !metaEl) return;
+
+  tagsBox.innerHTML = '';
+  (Array.isArray(data.tags) ? data.tags : []).forEach(tag => {
+    const span = document.createElement('span');
+    span.className = 'inline-block px-2 py-0.5 rounded font-label-sm text-label-sm font-semibold ' + (tag.cls || 'bg-primary-fixed text-on-primary-fixed');
+    span.textContent = tag.label || '';
+    tagsBox.appendChild(span);
+  });
+
+  titleEl.textContent = data.title || '';
+  bodyEl.textContent = data.content || 'Full details for this call are available inside the Samad portal.';
+
+  const metaParts = [];
+  if (data.event_location) metaParts.push('Schedule & Venue: ' + data.event_location);
+  if (data.domain) metaParts.push('Domain: ' + data.domain);
+  if (data.start_date && data.deadline_date && data.start_date === data.deadline_date) {
+    metaParts.push('Date: ' + data.start_date);
+  } else {
+    if (data.start_date) metaParts.push('Starts: ' + data.start_date);
+    if (data.deadline_date) metaParts.push('Date / Deadline: ' + data.deadline_date);
+  }
+  if (data.issued_by) metaParts.push('Issued by: ' + data.issued_by);
+  metaEl.textContent = metaParts.join('  •  ');
+
+  modal.classList.remove('hidden');
+}
+
+function closeNoticeCallModal() {
+  const modal = document.getElementById('noticeCallModal');
+  if (modal) modal.classList.add('hidden');
 }
 
 function filterProgramsByCategory(category, btn) {
@@ -1276,13 +1497,30 @@ function filterProgramsByCategory(category, btn) {
 
 function filterLandingPrograms(query) {
   const q = (query || '').toLowerCase().trim();
-  const cards = document.querySelectorAll('.program-card');
-  cards.forEach(card => {
+  let matchedPrograms = 0;
+  document.querySelectorAll('.program-card').forEach(card => {
     const hay = (card.getAttribute('data-search') || '') + ' ' + (card.textContent || '');
-    card.style.display = (!q || hay.toLowerCase().includes(q)) ? '' : 'none';
+    const show = !q || hay.toLowerCase().includes(q);
+    card.style.display = show ? '' : 'none';
+    if (show) matchedPrograms++;
   });
+
+  let matchedNotices = 0;
+  const noticeCards = document.querySelectorAll('.notice-call-card');
+  noticeCards.forEach(card => {
+    const hay = (card.getAttribute('data-search') || '') + ' ' + (card.textContent || '');
+    const show = !q || hay.toLowerCase().includes(q);
+    card.style.display = show ? '' : 'none';
+    if (show) matchedNotices++;
+  });
+  const emptyNoticeEl = document.getElementById('landingNoticeSearchEmpty');
+  if (emptyNoticeEl) {
+    emptyNoticeEl.classList.toggle('hidden', !(q && noticeCards.length > 0 && matchedNotices === 0));
+  }
+
   if (q.length >= 2) {
-    const target = document.getElementById('academic-programs');
+    const targetId = (matchedPrograms === 0 && matchedNotices > 0) ? 'news-events' : 'academic-programs';
+    const target = document.getElementById(targetId);
     if (target) {
       const rect = target.getBoundingClientRect();
       if (rect.top > window.innerHeight || rect.bottom < 0) {

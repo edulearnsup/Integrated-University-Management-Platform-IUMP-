@@ -32,6 +32,7 @@ $managerTabPermissions = [
     'attendance'     => 'dorm:attendance:manage',
     'supervisors'    => 'dorm:supervisors:manage',
     'festivals'      => 'dorm:festivals:manage',
+    'academic_terms' => 'dorm:academic_terms:manage',
     'skills'         => 'dorm:skills:view',
     'welfare'        => 'welfare:manage',
     'authjwt'        => 'auth:tokens:manage',
@@ -240,6 +241,128 @@ if (!function_exists('samad_jalali_to_gregorian_ymd')) {
 // دریافت تب فعال از پارامتر یا اولین تب مجاز برای این مدیر
 $requested_tab = trim((string)($_GET['tab'] ?? ''));
 $active_tab = in_array($requested_tab, $allowedManagerTabs, true) ? $requested_tab : $allowedManagerTabs[0];
+
+// -------------------------------------------------------------
+// ۰. اکشن AJAX: صدور رمز عبور موقت و برگه چاپ اطلاعات ورود دانشجو
+// -------------------------------------------------------------
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_issue_student_recovery_credentials'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+
+    $guardErr = '';
+    if (!samad_manager_guard_action($pdo, $jwtAuth, 'dorm:allocations:manage', $guardErr)) {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => $guardErr], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $targetStudentId = toEnglishDigits(trim((string)($_POST['student_id'] ?? '')));
+    if ($targetStudentId === '') {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
+        http_response_code(400);
+        echo json_encode(['success' => false, 'message' => 'شماره دانشجویی نامعتبر است.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    try {
+        $stmtRec = $pdo->prepare("
+            SELECT s.student_id, s.national_id, s.full_name, s.campus, s.field_of_study,
+                   r.room_number, r.floor
+            FROM `students` s
+            LEFT JOIN `dorm_allocations` da ON s.student_id = da.student_id AND da.is_active = 1
+            LEFT JOIN `dorm_rooms` r ON da.room_id = r.id
+            WHERE s.student_id = ?
+            LIMIT 1
+        ");
+        $stmtRec->execute([$targetStudentId]);
+        $studentRec = $stmtRec->fetch(PDO::FETCH_ASSOC);
+
+        if (!$studentRec) {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                @session_write_close();
+            }
+            http_response_code(404);
+            echo json_encode(['success' => false, 'message' => 'دانشجوی مورد نظر در سامانه یافت نشد.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        // تولید رمز عبور موقت تصادفی خوانا و قوی با random_int (بدون کاراکترهای گمراه‌کننده O/0/I/l/1)
+        $upperSet = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+        $lowerSet = 'abcdefghjkmnpqrstuvwxyz';
+        $digitSet = '23456789';
+        $symSet   = '@#$%';
+        $chars = [
+            $upperSet[random_int(0, strlen($upperSet) - 1)],
+            $upperSet[random_int(0, strlen($upperSet) - 1)],
+            $lowerSet[random_int(0, strlen($lowerSet) - 1)],
+            $lowerSet[random_int(0, strlen($lowerSet) - 1)],
+            $lowerSet[random_int(0, strlen($lowerSet) - 1)],
+            $lowerSet[random_int(0, strlen($lowerSet) - 1)],
+            $digitSet[random_int(0, strlen($digitSet) - 1)],
+            $digitSet[random_int(0, strlen($digitSet) - 1)],
+            $digitSet[random_int(0, strlen($digitSet) - 1)],
+            $symSet[random_int(0, strlen($symSet) - 1)],
+        ];
+        for ($idx = count($chars) - 1; $idx > 0; $idx--) {
+            $swapIdx = random_int(0, $idx);
+            $tmp = $chars[$idx];
+            $chars[$idx] = $chars[$swapIdx];
+            $chars[$swapIdx] = $tmp;
+        }
+        $tempPassword = implode('', $chars);
+        $newHash = password_hash($tempPassword, PASSWORD_BCRYPT);
+
+        $stmtUpdPass = $pdo->prepare("UPDATE `students` SET `password_hash` = ? WHERE `student_id` = ? LIMIT 1");
+        $stmtUpdPass->execute([$newHash, (string)$studentRec['student_id']]);
+
+        samad_log_auth_event(
+            $pdo,
+            'student_credentials_recovered',
+            (string)($jwtAuth['sub'] ?? ''),
+            'manager',
+            $jwtAuth['jti'] ?? null,
+            'manager_panel.php',
+            200,
+            "صدور رمز عبور موقت و برگه چاپ اطلاعات ورود برای دانشجو {$studentRec['full_name']} ({$studentRec['student_id']})"
+        );
+
+        list($jy, $jm, $jd) = gregorian_to_jalali((int)date('Y'), (int)date('n'), (int)date('j'));
+        $issuedDate = toPersianDigits(sprintf('%04d/%02d/%02d', $jy, $jm, $jd));
+        $issuedTime = toPersianDigits(date('H:i'));
+
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
+
+        echo json_encode([
+            'success' => true,
+            'student_id' => (string)$studentRec['student_id'],
+            'national_id' => (string)$studentRec['national_id'],
+            'full_name' => (string)$studentRec['full_name'],
+            'campus' => (string)($studentRec['campus'] ?? ''),
+            'field_of_study' => (string)($studentRec['field_of_study'] ?? ''),
+            'room_number' => (string)($studentRec['room_number'] ?? ''),
+            'floor' => (string)($studentRec['floor'] ?? ''),
+            'temp_password' => $tempPassword,
+            'issued_date' => $issuedDate,
+            'issued_time' => $issuedTime,
+            'issued_by' => (string)($jwtAuth['name'] ?? 'مدیریت امور دانشجویی'),
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    } catch (Throwable $e) {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
+        http_response_code(500);
+        echo json_encode(['success' => false, 'message' => 'خطا در صدور اطلاعات ورود جدید: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+}
 
 // -------------------------------------------------------------
 // ۱. عملیات: افزودن دانشجوی قبولی به جدول منبع (admitted_students)
@@ -1009,11 +1132,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action_add_superviso
 
         $sup_nid   = toEnglishDigits(trim($_POST['sup_national_id'] ?? ($_POST['mgr_national_id'] ?? '')));
         $sup_name  = trim($_POST['sup_full_name'] ?? ($_POST['mgr_full_name'] ?? ''));
-        $defaultPass = ($targetRole === 'manager') ? 'Admin@12345' : 'Super@12345';
         $sup_pass  = trim($_POST['sup_password'] ?? ($_POST['mgr_password'] ?? ''));
-        if ($sup_pass === '') {
-            $sup_pass = $defaultPass;
-        }
         $sup_shift_days  = trim($_POST['sup_shift_days'] ?? ($targetRole === 'manager' ? 'شنبه تا پنج‌شنبه' : 'شنبه تا چهارشنبه'));
         $sup_shift_hours = trim($_POST['sup_shift_hours'] ?? ($targetRole === 'manager' ? '۰۸:۰۰ الی ۱۶:۰۰ (اداری)' : '۲۲:۰۰ الی ۰۶:۰۰ (شیفت شب)'));
         $creatorNid = (string)($jwtAuth['sub'] ?? '');
@@ -1022,8 +1141,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action_add_superviso
             $err = "کد ملی باید دقیقاً ۱۰ رقم عددی معتبر باشد.";
         } elseif (empty($sup_name)) {
             $err = "لطفاً نام و نام خانوادگی کاربر را وارد نمایید.";
-        } elseif (strlen($sup_pass) < 4) {
-            $err = "کلمه عبور باید حداقل ۴ کاراکتر باشد.";
+        } elseif (strlen($sup_pass) < 6) {
+            $err = "کلمه عبور اختصاصی الزامی است و باید حداقل ۶ کاراکتر باشد.";
         } else {
             try {
                 $chk = $pdo->prepare("SELECT id, role FROM `admins` WHERE `national_id` = ?");
@@ -1299,42 +1418,76 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_resolve_mainte
     }
 }
 
-// ۱۰. عملیات: ایجاد فراخوان هدفمند جدید توسط مدیریت با بازه زمانی (دیت‌پیکر شروع و پایان)
+// ۱۰. عملیات: ایجاد فراخوان / رویداد / تقویم آموزشی / دستاورد هدفمند جدید توسط مدیریت
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_create_festival_call'])) {
     $active_tab = in_array('festivals', $allowedManagerTabs, true) ? 'festivals' : $active_tab;
     if (samad_manager_guard_action($pdo, $jwtAuth, 'dorm:festivals:manage', $err)) {
     $call_title   = trim($_POST['call_title'] ?? '');
     $call_cat     = trim($_POST['call_category'] ?? 'general');
     $call_desc    = trim($_POST['call_description'] ?? '');
+    $entry_type   = trim($_POST['call_entry_type'] ?? 'call');
+    if (!in_array($entry_type, ['call', 'event', 'calendar', 'achievement'], true)) {
+        $entry_type = 'call';
+    }
+    $isSingleDateType = in_array($entry_type, ['calendar', 'achievement'], true);
+    $event_location = ($entry_type === 'event') ? trim($_POST['event_location'] ?? '') : '';
+    $is_pinned      = (in_array($entry_type, ['event', 'achievement'], true) && !empty($_POST['is_pinned'])) ? 1 : 0;
+
+    list($defJy, $defJm, $defJd) = gregorian_to_jalali(intval(date('Y')), intval(date('n')), intval(date('j')));
+    $defaultStartStr = sprintf('%04d/%02d/%02d', $defJy, $defJm, $defJd);
+    $endTsDef = strtotime('+14 days');
+    list($defEndJy, $defEndJm, $defEndJd) = gregorian_to_jalali(intval(date('Y', $endTsDef)), intval(date('n', $endTsDef)), intval(date('j', $endTsDef)));
+    $defaultEndStr = sprintf('%04d/%02d/%02d', $defEndJy, $defEndJm, $defEndJd);
+
     if (!empty($_POST['call_start_year']) && !empty($_POST['call_start_month']) && !empty($_POST['call_start_day'])) {
         $call_start = sprintf('%04d/%02d/%02d', intval($_POST['call_start_year']), intval($_POST['call_start_month']), intval($_POST['call_start_day']));
     } else {
-        $call_start = trim($_POST['start_date'] ?? '1405/07/25');
+        $call_start = trim($_POST['start_date'] ?? $defaultStartStr);
     }
 
-    if (!empty($_POST['call_deadline_year']) && !empty($_POST['call_deadline_month']) && !empty($_POST['call_deadline_day'])) {
+    if ($isSingleDateType) {
+        $call_dead = $call_start;
+    } elseif (!empty($_POST['call_deadline_year']) && !empty($_POST['call_deadline_month']) && !empty($_POST['call_deadline_day'])) {
         $call_dead = sprintf('%04d/%02d/%02d', intval($_POST['call_deadline_year']), intval($_POST['call_deadline_month']), intval($_POST['call_deadline_day']));
     } else {
-        $call_dead = trim($_POST['deadline_date'] ?? '1405/08/10');
+        $call_dead = trim($_POST['deadline_date'] ?? $defaultEndStr);
     }
-    $target_team  = trim($_POST['target_sports_team'] ?? '');
-    $target_skill = trim($_POST['target_skill'] ?? '');
+    $target_team  = ($entry_type === 'call') ? trim($_POST['target_sports_team'] ?? '') : '';
+    $target_skill = in_array($entry_type, ['call', 'achievement'], true) ? trim($_POST['target_skill'] ?? '') : '';
 
     if (!empty($call_title)) {
         try {
             $cols = $pdo->query("SHOW COLUMNS FROM `festival_calls`")->fetchAll(PDO::FETCH_COLUMN);
-            $hasCat       = in_array('category', $cols);
-            $hasTargetCat = in_array('target_category', $cols);
-            $hasDesc      = in_array('description', $cols);
-            $hasContent   = in_array('content', $cols);
-            $hasCreatedBy = in_array('created_by', $cols);
-            $hasIssuedBy  = in_array('issued_by', $cols);
-            $hasStartDate = in_array('start_date', $cols);
+            $hasCat           = in_array('category', $cols, true);
+            $hasTargetCat     = in_array('target_category', $cols, true);
+            $hasDesc          = in_array('description', $cols, true);
+            $hasContent       = in_array('content', $cols, true);
+            $hasCreatedBy     = in_array('created_by', $cols, true);
+            $hasIssuedBy      = in_array('issued_by', $cols, true);
+            $hasStartDate     = in_array('start_date', $cols, true);
+            $hasEntryType     = in_array('entry_type', $cols, true);
+            $hasEventLocation = in_array('event_location', $cols, true);
+            $hasIsPinned      = in_array('is_pinned', $cols, true);
 
             $fields = ['title', 'deadline_date', 'target_sports_team'];
             $placeholders = ['?', '?', '?'];
             $params = [$call_title, $call_dead, !empty($target_team) ? $target_team : null];
 
+            if ($hasEntryType) {
+                $fields[] = 'entry_type';
+                $placeholders[] = '?';
+                $params[] = $entry_type;
+            }
+            if ($hasEventLocation) {
+                $fields[] = 'event_location';
+                $placeholders[] = '?';
+                $params[] = !empty($event_location) ? $event_location : null;
+            }
+            if ($hasIsPinned) {
+                $fields[] = 'is_pinned';
+                $placeholders[] = '?';
+                $params[] = $is_pinned;
+            }
             if ($hasStartDate) {
                 $fields[] = 'start_date';
                 $placeholders[] = '?';
@@ -1370,12 +1523,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_create_festiva
                 $placeholders[] = '?';
                 $params[] = $_SESSION['admin_name'] ?? 'مدیر امور دانشجویی';
             }
-            if (in_array('target_skill', $cols)) {
+            if (in_array('target_skill', $cols, true)) {
                 $fields[] = 'target_skill';
                 $placeholders[] = '?';
                 $params[] = !empty($target_skill) ? $target_skill : null;
             }
-            if (in_array('is_active', $cols)) {
+            if (in_array('is_active', $cols, true)) {
                 $fields[] = 'is_active';
                 $placeholders[] = '1';
             }
@@ -1383,26 +1536,337 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_create_festiva
             $sql = "INSERT INTO `festival_calls` (`" . implode('`, `', $fields) . "`) VALUES (" . implode(', ', $placeholders) . ")";
             $stmt = $pdo->prepare($sql);
             $stmt->execute($params);
-            $msg = "فراخوان هدفمند «{$call_title}» (از تاریخ {$call_start} تا {$call_dead}) با موفقیت صادر و منتشر گردید.";
+
+            $entryTypeLabels = [
+                'call'        => 'فراخوان هدفمند',
+                'event'       => 'رویداد پیش‌رو',
+                'calendar'    => 'رویداد تقویم آموزشی',
+                'achievement' => 'دستاورد دانشگاهی',
+            ];
+            $entryLabel = $entryTypeLabels[$entry_type] ?? 'مورد جدید';
+            $pinNotice = $is_pinned ? ' (پین‌شده در صفحه لندینگ)' : '';
+            if ($entry_type === 'calendar') {
+                if ($call_start < $defaultStartStr) {
+                    $msg = "{$entryLabel} «{$call_title}» با تاریخ گذشته ({$call_start}) فقط در پایگاه داده ذخیره گردید.";
+                } elseif ($call_start > $defaultStartStr) {
+                    $msg = "{$entryLabel} «{$call_title}» برای تاریخ آینده ({$call_start}) در پنل مدیر ثبت شد و در موعد مقرر در لندینگ نمایش داده می‌شود.";
+                } else {
+                    $msg = "{$entryLabel} «{$call_title}» با تاریخ امروز ({$call_start}) ثبت و در لندینگ منتشر گردید.";
+                }
+            } elseif ($entry_type === 'achievement') {
+                $msg = "{$entryLabel} «{$call_title}» (تاریخ ثبت: {$call_start}){$pinNotice} با موفقیت صادر و منتشر گردید.";
+            } else {
+                $msg = "{$entryLabel} «{$call_title}» (از تاریخ {$call_start} تا {$call_dead}){$pinNotice} با موفقیت صادر و منتشر گردید.";
+            }
         } catch (Exception $e) {
-            $err = "خطا در ایجاد فراخوان: " . $e->getMessage();
+            $err = "خطا در ثبت مورد جدید: " . $e->getMessage();
         }
     } else {
-        $err = "عنوان فراخوان الزامی است.";
+        $err = "عنوان مورد الزامی است.";
     }
     }
 }
 
-// ۱۱. عملیات: حذف فراخوان
+// ۱۰-ب. عملیات: ویرایش فراخوان / رویداد / تقویم آموزشی / دستاورد
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_update_festival_call'])) {
+    $active_tab = in_array('festivals', $allowedManagerTabs, true) ? 'festivals' : $active_tab;
+    if (samad_manager_guard_action($pdo, $jwtAuth, 'dorm:festivals:manage', $err)) {
+        $cid          = intval($_POST['call_id'] ?? 0);
+        $call_title   = trim($_POST['call_title'] ?? '');
+        $call_cat     = trim($_POST['call_category'] ?? 'general');
+        $call_desc    = trim($_POST['call_description'] ?? '');
+        $entry_type   = trim($_POST['call_entry_type'] ?? 'call');
+        if (!in_array($entry_type, ['call', 'event', 'calendar', 'achievement'], true)) {
+            $entry_type = 'call';
+        }
+        $isSingleDateType = in_array($entry_type, ['calendar', 'achievement'], true);
+        $event_location = ($entry_type === 'event') ? trim($_POST['event_location'] ?? '') : '';
+        $is_pinned      = (in_array($entry_type, ['event', 'achievement'], true) && !empty($_POST['is_pinned'])) ? 1 : 0;
+
+        list($defJy, $defJm, $defJd) = gregorian_to_jalali(intval(date('Y')), intval(date('n')), intval(date('j')));
+        $defaultStartStr = sprintf('%04d/%02d/%02d', $defJy, $defJm, $defJd);
+        $endTsDef = strtotime('+14 days');
+        list($defEndJy, $defEndJm, $defEndJd) = gregorian_to_jalali(intval(date('Y', $endTsDef)), intval(date('n', $endTsDef)), intval(date('j', $endTsDef)));
+        $defaultEndStr = sprintf('%04d/%02d/%02d', $defEndJy, $defEndJm, $defEndJd);
+
+        if (!empty($_POST['call_start_year']) && !empty($_POST['call_start_month']) && !empty($_POST['call_start_day'])) {
+            $call_start = sprintf('%04d/%02d/%02d', intval($_POST['call_start_year']), intval($_POST['call_start_month']), intval($_POST['call_start_day']));
+        } else {
+            $call_start = trim($_POST['start_date'] ?? $defaultStartStr);
+        }
+
+        if ($isSingleDateType) {
+            $call_dead = $call_start;
+        } elseif (!empty($_POST['call_deadline_year']) && !empty($_POST['call_deadline_month']) && !empty($_POST['call_deadline_day'])) {
+            $call_dead = sprintf('%04d/%02d/%02d', intval($_POST['call_deadline_year']), intval($_POST['call_deadline_month']), intval($_POST['call_deadline_day']));
+        } else {
+            $call_dead = trim($_POST['deadline_date'] ?? $defaultEndStr);
+        }
+        $target_team  = ($entry_type === 'call') ? trim($_POST['target_sports_team'] ?? '') : '';
+        $target_skill = in_array($entry_type, ['call', 'achievement'], true) ? trim($_POST['target_skill'] ?? '') : '';
+
+        if ($cid <= 0) {
+            $err = "شناسه مورد برای ویرایش معتبر نیست.";
+        } elseif (empty($call_title)) {
+            $err = "عنوان مورد الزامی است.";
+        } else {
+            try {
+                $cols = $pdo->query("SHOW COLUMNS FROM `festival_calls`")->fetchAll(PDO::FETCH_COLUMN);
+                $sets = ['`title` = ?', '`deadline_date` = ?', '`target_sports_team` = ?'];
+                $params = [$call_title, $call_dead, !empty($target_team) ? $target_team : null];
+
+                if (in_array('entry_type', $cols, true)) {
+                    $sets[] = '`entry_type` = ?';
+                    $params[] = $entry_type;
+                }
+                if (in_array('event_location', $cols, true)) {
+                    $sets[] = '`event_location` = ?';
+                    $params[] = !empty($event_location) ? $event_location : null;
+                }
+                if (in_array('is_pinned', $cols, true)) {
+                    $sets[] = '`is_pinned` = ?';
+                    $params[] = $is_pinned;
+                }
+                if (in_array('start_date', $cols, true)) {
+                    $sets[] = '`start_date` = ?';
+                    $params[] = $call_start;
+                }
+                if (in_array('category', $cols, true)) {
+                    $sets[] = '`category` = ?';
+                    $params[] = $call_cat;
+                }
+                if (in_array('target_category', $cols, true)) {
+                    $sets[] = '`target_category` = ?';
+                    $params[] = ($call_cat === 'general' ? 'all' : $call_cat);
+                }
+                if (in_array('description', $cols, true)) {
+                    $sets[] = '`description` = ?';
+                    $params[] = $call_desc;
+                }
+                if (in_array('content', $cols, true)) {
+                    $sets[] = '`content` = ?';
+                    $params[] = $call_desc;
+                }
+                if (in_array('target_skill', $cols, true)) {
+                    $sets[] = '`target_skill` = ?';
+                    $params[] = !empty($target_skill) ? $target_skill : null;
+                }
+
+                $params[] = $cid;
+                $sql = "UPDATE `festival_calls` SET " . implode(', ', $sets) . " WHERE `id` = ?";
+                $pdo->prepare($sql)->execute($params);
+
+                $entryTypeLabels = [
+                    'call'        => 'فراخوان هدفمند',
+                    'event'       => 'رویداد پیش‌رو',
+                    'calendar'    => 'رویداد تقویم آموزشی',
+                    'achievement' => 'دستاورد دانشگاهی',
+                ];
+                $entryLabel = $entryTypeLabels[$entry_type] ?? 'مورد';
+                $msg = "{$entryLabel} «{$call_title}» با موفقیت ویرایش و به‌روزرسانی گردید.";
+            } catch (Exception $e) {
+                $err = "خطا در ویرایش مورد: " . $e->getMessage();
+            }
+        }
+    }
+}
+
+// ۱۱. عملیات: حذف فراخوان / مورد انتشار
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_delete_festival_call'])) {
     $active_tab = in_array('festivals', $allowedManagerTabs, true) ? 'festivals' : $active_tab;
     if (samad_manager_guard_action($pdo, $jwtAuth, 'dorm:festivals:manage', $err)) {
         $cid = intval($_POST['call_id'] ?? 0);
         try {
             $pdo->prepare("DELETE FROM `festival_calls` WHERE `id` = ?")->execute([$cid]);
-            $msg = "فراخوان با موفقیت حذف گردید.";
+            $msg = "مورد انتخاب‌شده با موفقیت حذف گردید.";
         } catch (Exception $e) {
-            $err = "خطا در حذف فراخوان: " . $e->getMessage();
+            $err = "خطا در حذف مورد: " . $e->getMessage();
+        }
+    }
+}
+
+// ۱۱-ب. عملیات: پین / آن‌پین کردن رویداد یا دستاورد در صفحه لندینگ
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_toggle_pin_festival_call'])) {
+    $active_tab = in_array('festivals', $allowedManagerTabs, true) ? 'festivals' : $active_tab;
+    if (samad_manager_guard_action($pdo, $jwtAuth, 'dorm:festivals:manage', $err)) {
+        $cid = intval($_POST['call_id'] ?? 0);
+        try {
+            $stPinCheck = $pdo->prepare("SELECT `id`, `title`, `entry_type`, `is_pinned` FROM `festival_calls` WHERE `id` = ? LIMIT 1");
+            $stPinCheck->execute([$cid]);
+            $rowPin = $stPinCheck->fetch();
+            if (!$rowPin) {
+                $err = "مورد انتخاب‌شده یافت نشد.";
+            } else {
+                $rowEntryType = (string)($rowPin['entry_type'] ?? 'call');
+                if (!in_array($rowEntryType, ['event', 'achievement'], true)) {
+                    $err = "قابلیت پین کردن فقط برای «رویدادها» و «دستاوردها» فعال است.";
+                } else {
+                    $newPin = !empty($rowPin['is_pinned']) ? 0 : 1;
+                    $pdo->prepare("UPDATE `festival_calls` SET `is_pinned` = ? WHERE `id` = ?")->execute([$newPin, $cid]);
+                    $msg = $newPin
+                        ? "مورد «{$rowPin['title']}» با موفقیت در صفحه لندینگ پین شد و در اولویت اول نمایش قرار گرفت."
+                        : "پین مورد «{$rowPin['title']}» از صفحه لندینگ برداشته شد.";
+                }
+            }
+        } catch (Exception $e) {
+            $err = "خطا در تغییر وضعیت پین: " . $e->getMessage();
+        }
+    }
+}
+
+// -------------------------------------------------------------
+// ۱۱-ج. عملیات مدیریت فصول تحصیلی (افزودن/حذف ترم و دروس کاردانی و کارشناسی)
+// -------------------------------------------------------------
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_add_academic_term'])) {
+    $active_tab = in_array('academic_terms', $allowedManagerTabs, true) ? 'academic_terms' : $active_tab;
+    if (samad_manager_guard_action($pdo, $jwtAuth, 'dorm:academic_terms:manage', $err)) {
+        $termCode = toEnglishDigits(trim((string)($_POST['term_code'] ?? '')));
+        $yearStart = toEnglishDigits(trim((string)($_POST['academic_year_start'] ?? '')));
+        $yearEnd = toEnglishDigits(trim((string)($_POST['academic_year_end'] ?? '')));
+        $legacyYear = toEnglishDigits(trim((string)($_POST['academic_year'] ?? '')));
+        $academicYear = '';
+        $yearValidationErr = '';
+
+        if ($yearStart !== '' || $yearEnd !== '') {
+            if (!preg_match('/^\d{4}$/', $yearStart) || !preg_match('/^\d{4}$/', $yearEnd)) {
+                $yearValidationErr = "لطفاً سال شروع و سال پایان تحصیلی را به‌صورت دو عدد ۴ رقمی معتبر وارد کنید (مثال: 1404 و 1405).";
+            } elseif (intval($yearEnd) < intval($yearStart)) {
+                $yearValidationErr = "سال پایان تحصیلی نمی‌تواند کوچک‌تر از سال شروع باشد.";
+            } else {
+                $academicYear = "{$yearStart}-{$yearEnd}";
+            }
+        } elseif ($legacyYear !== '') {
+            $academicYear = $legacyYear;
+        }
+
+        $season = trim((string)($_POST['term_season'] ?? 'مهر'));
+        $customTitle = trim((string)($_POST['term_title'] ?? ''));
+        $isActive = !empty($_POST['term_is_active']) ? 1 : 0;
+
+        if (!in_array($season, ['مهر', 'بهمن'], true)) {
+            $season = 'مهر';
+        }
+        $title = $customTitle !== '' ? $customTitle : ("ترم {$season} {$academicYear}");
+
+        if ($yearValidationErr !== '') {
+            $err = $yearValidationErr;
+        } elseif ($termCode === '' || $academicYear === '') {
+            $err = "وارد کردن کد ترم و هر دو بخش سال تحصیلی (شروع و پایان) الزامی است.";
+        } else {
+            try {
+                $chkCode = $pdo->prepare("SELECT `id` FROM `academic_terms` WHERE `term_code` = ? LIMIT 1");
+                $chkCode->execute([$termCode]);
+                if ($chkCode->fetch()) {
+                    $err = "ترمی با کد «{$termCode}» قبلاً در سامانه ثبت شده است.";
+                } else {
+                    $insTerm = $pdo->prepare("
+                        INSERT INTO `academic_terms` (`term_code`, `academic_year`, `season`, `title`, `is_active`)
+                        VALUES (?, ?, ?, ?, ?)
+                    ");
+                    $insTerm->execute([$termCode, $academicYear, $season, $title, $isActive]);
+                    $msg = "فصل تحصیلی «{$title}» با کد «{$termCode}» با موفقیت ثبت شد.";
+                }
+            } catch (Exception $e) {
+                $err = "خطا در ثبت ترم تحصیلی: " . $e->getMessage();
+            }
+        }
+    }
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_toggle_academic_term'])) {
+    $active_tab = in_array('academic_terms', $allowedManagerTabs, true) ? 'academic_terms' : $active_tab;
+    if (samad_manager_guard_action($pdo, $jwtAuth, 'dorm:academic_terms:manage', $err)) {
+        $tid = intval($_POST['term_id'] ?? 0);
+        if ($tid > 0) {
+            try {
+                $stTerm = $pdo->prepare("SELECT `id`, `title`, `is_active` FROM `academic_terms` WHERE `id` = ? LIMIT 1");
+                $stTerm->execute([$tid]);
+                $termRow = $stTerm->fetch();
+                if ($termRow) {
+                    $newActive = !empty($termRow['is_active']) ? 0 : 1;
+                    $pdo->prepare("UPDATE `academic_terms` SET `is_active` = ? WHERE `id` = ?")->execute([$newActive, $tid]);
+                    $msg = $newActive
+                        ? "ترم «{$termRow['title']}» برای ثبت‌نام دانشجویان فعال شد."
+                        : "ترم «{$termRow['title']}» در صفحه ثبت‌نام غیرفعال شد.";
+                }
+            } catch (Exception $e) {
+                $err = "خطا در تغییر وضعیت ترم: " . $e->getMessage();
+            }
+        }
+    }
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_delete_academic_term'])) {
+    $active_tab = in_array('academic_terms', $allowedManagerTabs, true) ? 'academic_terms' : $active_tab;
+    if (samad_manager_guard_action($pdo, $jwtAuth, 'dorm:academic_terms:manage', $err)) {
+        $tid = intval($_POST['term_id'] ?? 0);
+        if ($tid > 0) {
+            try {
+                $pdo->prepare("DELETE FROM `academic_term_courses` WHERE `term_id` = ?")->execute([$tid]);
+                $pdo->prepare("DELETE FROM `academic_terms` WHERE `id` = ?")->execute([$tid]);
+                $msg = "ترم تحصیلی و دروس مرتبط با آن با موفقیت حذف گردید.";
+            } catch (Exception $e) {
+                $err = "خطا در حذف ترم تحصیلی: " . $e->getMessage();
+            }
+        }
+    }
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_add_term_course'])) {
+    $active_tab = in_array('academic_terms', $allowedManagerTabs, true) ? 'academic_terms' : $active_tab;
+    if (samad_manager_guard_action($pdo, $jwtAuth, 'dorm:academic_terms:manage', $err)) {
+        $tid = intval($_POST['term_id'] ?? 0);
+        $degree = trim((string)($_POST['degree_level'] ?? 'کاردانی'));
+        $courseName = trim((string)($_POST['course_name'] ?? ''));
+        $courseCode = toEnglishDigits(trim((string)($_POST['course_code'] ?? '')));
+        $unitCount = max(1, min(10, intval($_POST['unit_count'] ?? 3)));
+        $fieldOfStudy = trim((string)($_POST['course_field_of_study'] ?? ''));
+
+        if (!in_array($degree, ['کاردانی', 'کارشناسی'], true)) {
+            $degree = 'کاردانی';
+        }
+        if ($tid <= 0 || $courseName === '') {
+            $err = "انتخاب ترم تحصیلی و وارد کردن نام درس الزامی است.";
+        } else {
+            try {
+                $stCheckTerm = $pdo->prepare("SELECT `title` FROM `academic_terms` WHERE `id` = ? LIMIT 1");
+                $stCheckTerm->execute([$tid]);
+                $termTitleFound = $stCheckTerm->fetchColumn();
+                if (!$termTitleFound) {
+                    $err = "ترم انتخاب‌شده در پایگاه داده یافت نشد.";
+                } else {
+                    $insCourse = $pdo->prepare("
+                        INSERT INTO `academic_term_courses` (`term_id`, `degree_level`, `course_name`, `course_code`, `unit_count`, `field_of_study`)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    ");
+                    $insCourse->execute([
+                        $tid,
+                        $degree,
+                        $courseName,
+                        $courseCode !== '' ? $courseCode : null,
+                        $unitCount,
+                        $fieldOfStudy !== '' ? $fieldOfStudy : null,
+                    ]);
+                    $msg = "درس «{$courseName}» (مقطع {$degree}) به «{$termTitleFound}» اضافه شد.";
+                }
+            } catch (Exception $e) {
+                $err = "خطا در افزودن درس به ترم: " . $e->getMessage();
+            }
+        }
+    }
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_delete_term_course'])) {
+    $active_tab = in_array('academic_terms', $allowedManagerTabs, true) ? 'academic_terms' : $active_tab;
+    if (samad_manager_guard_action($pdo, $jwtAuth, 'dorm:academic_terms:manage', $err)) {
+        $cid = intval($_POST['course_id'] ?? 0);
+        if ($cid > 0) {
+            try {
+                $pdo->prepare("DELETE FROM `academic_term_courses` WHERE `id` = ?")->execute([$cid]);
+                $msg = "درس انتخاب‌شده از فهرست ترم حذف گردید.";
+            } catch (Exception $e) {
+                $err = "خطا در حذف درس: " . $e->getMessage();
+            }
         }
     }
 }
@@ -1411,27 +1875,78 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_delete_festiva
 // ۱۲. عملیات خدمات رفاهی: تنظیمات سالن بدنسازی، سانس‌ها، رزرو تیم و لغو با عودت وجه
 // -------------------------------------------------------------
 
+if (!function_exists('samad_ensure_welfare_gym')) {
+    function samad_ensure_welfare_gym(PDO $pdo, int $preferredId = 0): array {
+        if ($preferredId > 0) {
+            $stmtPref = $pdo->prepare("SELECT * FROM `welfare_services` WHERE `id` = ? LIMIT 1");
+            $stmtPref->execute([$preferredId]);
+            $row = $stmtPref->fetch();
+            if ($row) {
+                return $row;
+            }
+        }
+        $row = $pdo->query("SELECT * FROM `welfare_services` WHERE `category` = 'gym' ORDER BY `id` ASC LIMIT 1")->fetch();
+        if ($row) {
+            return $row;
+        }
+        $stmtIns = $pdo->prepare("
+            INSERT INTO `welfare_services`
+                (`title`, `category`, `location`, `hourly_rate_rials`, `slot_duration_hours`, `capacity_per_slot`, `rules_guidelines`, `is_active`)
+            VALUES (?, 'gym', ?, 50000, 2, 20, ?, 1)
+        ");
+        $stmtIns->execute([
+            'سالن بدنسازی و پرورش اندام پردیس',
+            'زیرزمین خوابگاه مرکزی صمد',
+            'همراه داشتن کفش ورزشی تمیز، حوله شخصی و کارت دانشجویی الزامی است.'
+        ]);
+        $newId = (int)$pdo->lastInsertId();
+        $stmtNew = $pdo->prepare("SELECT * FROM `welfare_services` WHERE `id` = ? LIMIT 1");
+        $stmtNew->execute([$newId]);
+        return $stmtNew->fetch() ?: [
+            'id' => $newId,
+            'title' => 'سالن بدنسازی و پرورش اندام پردیس',
+            'category' => 'gym',
+            'location' => 'زیرزمین خوابگاه مرکزی صمد',
+            'hourly_rate_rials' => 50000,
+            'slot_duration_hours' => 2,
+            'capacity_per_slot' => 20,
+            'rules_guidelines' => 'همراه داشتن کفش ورزشی تمیز، حوله شخصی و کارت دانشجویی الزامی است.',
+            'is_active' => 1,
+        ];
+    }
+}
+
 // ۱۲.۱ ویرایش مشخصات و نرخ ساعتی سالن بدنسازی
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_update_welfare_gym'])) {
     $active_tab  = in_array('welfare', $allowedManagerTabs, true) ? 'welfare' : $active_tab;
     if (samad_manager_guard_action($pdo, $jwtAuth, 'welfare:manage', $err)) {
-    $serv_id     = intval($_POST['service_id'] ?? 1);
+    $serv_id     = intval($_POST['service_id'] ?? 0);
     $title       = trim($_POST['service_title'] ?? 'سالن بدنسازی و پرورش اندام پردیس');
     $location    = trim($_POST['service_location'] ?? 'زیرزمین خوابگاه مرکزی صمد');
     $rate_rials  = max(0, intval($_POST['hourly_rate_rials'] ?? 50000));
-    $capacity    = max(5, intval($_POST['capacity_per_slot'] ?? 20));
+    $capacity    = max(5, min(60, intval($_POST['capacity_per_slot'] ?? 20)));
     $is_active   = isset($_POST['is_active']) ? 1 : 0;
     $rules       = trim($_POST['rules_guidelines'] ?? '');
 
     try {
+        $gymRow = samad_ensure_welfare_gym($pdo, $serv_id);
+        $realServId = (int)$gymRow['id'];
         $stmtGym = $pdo->prepare("
             UPDATE `welfare_services` SET 
                 `title` = ?, `location` = ?, `hourly_rate_rials` = ?, 
                 `capacity_per_slot` = ?, `is_active` = ?, `rules_guidelines` = ?
             WHERE `id` = ?
         ");
-        $stmtGym->execute([$title, $location, $rate_rials, $capacity, $is_active, $rules, $serv_id]);
-        $msg = "تنظیمات سالن بدنسازی و نرخ ساعتی با موفقیت ذخیره گردید.";
+        $stmtGym->execute([$title, $location, $rate_rials, $capacity, $is_active, $rules, $realServId]);
+
+        // همگام‌سازی ظرفیت سانس‌های پیش‌رو با ظرفیت جدید سالن (بدون کاهش زیر تعداد رزرو فعلی)
+        $pdo->prepare("
+            UPDATE `welfare_service_slots`
+            SET `total_capacity` = GREATEST(`booked_count`, ?)
+            WHERE `service_id` = ? AND `slot_date_gregorian` >= CURDATE()
+        ")->execute([$capacity, $realServId]);
+
+        $msg = "تنظیمات سالن بدنسازی، ظرفیت سانس‌های پیش‌رو و نرخ ساعتی با موفقیت ذخیره گردید.";
     } catch (Exception $e) {
         $err = "خطا در ذخیره مشخصات سالن: " . $e->getMessage();
     }
@@ -1442,11 +1957,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_update_welfare
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_generate_gym_slots'])) {
     $active_tab = in_array('welfare', $allowedManagerTabs, true) ? 'welfare' : $active_tab;
     if (samad_manager_guard_action($pdo, $jwtAuth, 'welfare:manage', $err)) {
-    $serv_id = intval($_POST['service_id'] ?? 1);
+    $reqServId = intval($_POST['service_id'] ?? 0);
     try {
-        // واکشی ظرفیت سالن
-        $servRow = $pdo->query("SELECT * FROM `welfare_services` WHERE `id` = {$serv_id}")->fetch();
-        $cap = $servRow ? intval($servRow['capacity_per_slot']) : 20;
+        // اطمینان از وجود رکورد سالن بدنسازی در جدول welfare_services و واکشی ظرفیت آن
+        $servRow = samad_ensure_welfare_gym($pdo, $reqServId);
+        $serv_id = (int)$servRow['id'];
+        $cap = max(5, intval($servRow['capacity_per_slot'] ?? 20));
+
+        // اتصال سانس‌های سرگردان احتمالی به این سرویس
+        $pdo->prepare("
+            UPDATE `welfare_service_slots` s
+            LEFT JOIN `welfare_services` w ON s.`service_id` = w.`id`
+            SET s.`service_id` = ?
+            WHERE w.`id` IS NULL
+        ")->execute([$serv_id]);
 
         // بلوک‌های استاندارد سانس روزانه (۲ ساعته)
         // ۸ تا ۱۰، ۱۰ تا ۱۲، (۱۲ تا ۱۴ ناهار مسدود)، ۱۴ تا ۱۶، ۱۶ تا ۱۸، ۱۸ تا ۲۰، ۲۰ تا ۲۲
@@ -1471,9 +1995,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_generate_gym_s
         ];
 
         $insCount = 0;
-        // تولید سانس برای ۷ روز آینده
+        $baseTodayTs = strtotime('today');
+        $chkSlot = $pdo->prepare("SELECT id FROM `welfare_service_slots` WHERE `service_id` = ? AND `slot_date_gregorian` = ? AND `start_time` = ?");
+        $insSlot = $pdo->prepare("
+            INSERT INTO `welfare_service_slots`
+                (`service_id`, `slot_date_jalali`, `slot_date_gregorian`, `day_name_fa`, `start_time`, `end_time`, `duration_hours`, `total_capacity`, `booked_count`, `is_blocked`, `block_reason`)
+            VALUES
+                (?, ?, ?, ?, ?, ?, 2, ?, 0, ?, ?)
+        ");
+
+        // تولید سانس برای ۷ روز آینده (امروز تا ۶ روز آینده)
         for ($i = 0; $i < 7; $i++) {
-            $ts = strtotime("+{$i} days");
+            $ts = strtotime("+{$i} days", $baseTodayTs);
             $gDate = date('Y-m-d', $ts);
             $dayOfWeek = date('l', $ts);
             $dayFa = $dayNamesFa[$dayOfWeek] ?? 'نامشخص';
@@ -1482,16 +2015,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_generate_gym_s
             $jDate = sprintf('%04d/%02d/%02d', $jy, $jm, $jd);
 
             foreach ($standardSlots as $slot) {
-                // بررسی عدم وجود قبلی
-                $chkSlot = $pdo->prepare("SELECT id FROM `welfare_service_slots` WHERE `service_id` = ? AND `slot_date_gregorian` = ? AND `start_time` = ?");
                 $chkSlot->execute([$serv_id, $gDate, $slot['start']]);
                 if (!$chkSlot->fetch()) {
-                    $insSlot = $pdo->prepare("
-                        INSERT INTO `welfare_service_slots`
-                            (`service_id`, `slot_date_jalali`, `slot_date_gregorian`, `day_name_fa`, `start_time`, `end_time`, `duration_hours`, `total_capacity`, `booked_count`, `is_blocked`, `block_reason`)
-                        VALUES
-                            (?, ?, ?, ?, ?, ?, 2, ?, 0, ?, ?)
-                    ");
                     $insSlot->execute([$serv_id, $jDate, $gDate, $dayFa, $slot['start'], $slot['end'], $cap, $slot['is_blocked'], $slot['reason']]);
                     $insCount++;
                 }
@@ -1520,7 +2045,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_team_reserve_s
             $slotStmt->execute([$slot_id]);
             $slot = $slotStmt->fetch();
 
-            if ($slot) {
+            if (!$slot) {
+                $pdo->rollBack();
+                $err = "سانس مورد نظر یافت نشد.";
+            } elseif (!empty($slot['is_blocked'])) {
+                $pdo->rollBack();
+                $err = "این سانس در حال حاضر مسدود است. ابتدا سانس را بازگشایی کنید.";
+            } elseif (intval($slot['booked_count'] ?? 0) > 0) {
+                $pdo->rollBack();
+                $err = "این سانس دارای " . intval($slot['booked_count']) . " نوبت رزروشده است. ابتدا نوبت‌های فعلی را لغو و عودت وجه نمایید.";
+            } else {
                 // به‌روزرسانی وضعیت سانس به اختصاصی تیم
                 $upSlot = $pdo->prepare("
                     UPDATE `welfare_service_slots` SET 
@@ -1533,7 +2067,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_team_reserve_s
 
                 // ثبت همزمان در جدول فراخوان‌های هدفمند (festival_calls) تا در پنل دانشجویان عضو تیم ورزشی ظاهر شود
                 $callTitle = "🎯 نوبت تمرین اختصاصی {$team_name} در سالن بدنسازی پردیس";
-                $callContent = "به اطلاع اعضای محترم {$team_name} می‌رساند، سانس روز {$slot['day_name_fa']} مورخ {$slot['slot_date_jalali']} از ساعت " . substr($slot['start_time'], 0, 5) . " الی " . substr($slot['end_time'], 0, 5) . " به صورت اختصاصی برای تمرین بدنسازی و آمادگی جسمانی تیم شما رزرو گردیده است.\nتوضیحات: {$notes}\nورود برای کلیه اعضای تیم رایگان بوده و همراه داشتن کفش سالنی و حوله الزامی است.";
+                $callContent = "به اطلاع اعضای محترم {$team_name} می‌رساند، سانس روز {$slot['day_name_fa']} مورخ {$slot['slot_date_jalali']} از ساعت " . substr($slot['start_time'], 0, 5) . " الی " . substr($slot['end_time'], 0, 5) . " به صورت اختصاصی برای تمرین بدنسازی و آمادگی جسمانی تیم شما رزرو گردیده است.\nتوضیحات: {$notes}\nهمراه داشتن کفش سالنی تمیز و حوله شخصی الزامی است.";
                 
                 $insCall = $pdo->prepare("
                     INSERT INTO `festival_calls` 
@@ -1541,22 +2075,57 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_team_reserve_s
                     VALUES 
                         (?, 'sports', ?, ?, ?, ?, ?, 1)
                 ");
-                $mgrName = $_SESSION['admin_name'] ?? 'مدیر امور ورزشی و رفاهی پردیس';
+                $mgrName = $jwtAuth['name'] ?? $_SESSION['admin_name'] ?? 'مدیر امور ورزشی و رفاهی پردیس';
                 $insCall->execute([$callTitle, $team_name, $callContent, $slot['slot_date_jalali'], $mgrName, $slot['slot_date_jalali']]);
 
                 $pdo->commit();
                 $msg = "سانس {$slot['day_name_fa']} ({$slot['slot_date_jalali']}) با موفقیت برای «{$team_name}» قفل شد و اعلان تمرینی در کارتابل دانشجویان این تیم منتشر گردید.";
-            } else {
-                $pdo->rollBack();
-                $err = "سانس مورد نظر یافت نشد.";
             }
         } catch (Exception $e) {
-            $pdo->rollBack();
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             $err = "خطا در رزرو سانس برای تیم ورزشی: " . $e->getMessage();
         }
     } else {
         $err = "لطفاً سانس و تیم ورزشی مورد نظر را مشخص فرمایید.";
     }
+    }
+}
+
+// ۱۲.۳.۱ آزادسازی سانس اختصاصی تیم ورزشی به حالت عمومی (در صورت نبود رزرو یا نیاز به لغو انحصار تیم)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_release_team_slot'])) {
+    $active_tab = in_array('welfare', $allowedManagerTabs, true) ? 'welfare' : $active_tab;
+    if (samad_manager_guard_action($pdo, $jwtAuth, 'welfare:manage', $err)) {
+        $slot_id = intval($_POST['slot_id'] ?? 0);
+        if ($slot_id > 0) {
+            try {
+                $pdo->beginTransaction();
+                $slotStmt = $pdo->prepare("SELECT * FROM `welfare_service_slots` WHERE `id` = ? FOR UPDATE");
+                $slotStmt->execute([$slot_id]);
+                $slot = $slotStmt->fetch();
+                if (!$slot) {
+                    $pdo->rollBack();
+                    $err = "سانس مورد نظر یافت نشد.";
+                } elseif (intval($slot['booked_count'] ?? 0) > 0) {
+                    $pdo->rollBack();
+                    $err = "این سانس دارای نوبت فعال است؛ برای آزادسازی کامل ابتدا نوبت‌های ثبت‌شده را لغو و عودت وجه کنید.";
+                } else {
+                    $pdo->prepare("
+                        UPDATE `welfare_service_slots`
+                        SET `is_team_reserved` = 0, `reserved_team_name` = NULL, `team_notes` = NULL
+                        WHERE `id` = ?
+                    ")->execute([$slot_id]);
+                    $pdo->commit();
+                    $msg = "انحصار تیم ورزشی برای سانس {$slot['day_name_fa']} ({$slot['slot_date_jalali']}) لغو شد و سانس برای نوبت‌گیری عمومی آزاد گردید.";
+                }
+            } catch (Exception $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                $err = "خطا در آزادسازی سانس تیمی: " . $e->getMessage();
+            }
+        }
     }
 }
 
@@ -2179,10 +2748,53 @@ if (count($roomRankings) > 0) {
     $overallCleanlinessScore = round($sumAvg / count($roomRankings), 2);
 }
 
-// ۱۲. واکشی فراخوان‌های صادر شده توسط مدیریت (Festival Calls)
+// ۱۲. واکشی فراخوان‌ها، رویدادها، تقویم آموزشی و دستاوردهای صادر شده توسط مدیریت
 $festivalCalls = [];
 try {
-    $festivalCalls = $pdo->query("SELECT * FROM `festival_calls` ORDER BY `id` DESC")->fetchAll();
+    $festivalCalls = $pdo->query("SELECT * FROM `festival_calls` ORDER BY `is_pinned` DESC, `id` DESC")->fetchAll();
+} catch (Exception $e) {
+    try {
+        $festivalCalls = $pdo->query("SELECT * FROM `festival_calls` ORDER BY `id` DESC")->fetchAll();
+    } catch (Exception $e2) {}
+}
+
+// ۱۲-ب. واکشی فصول تحصیلی (ترم‌ها) و دروس کاردانی / کارشناسی
+$academicTerms = [];
+$termCoursesByTerm = [];
+$termStudentCounts = [];
+$totalTermCoursesCount = 0;
+try {
+    $academicTerms = $pdo->query("
+        SELECT * FROM `academic_terms`
+        ORDER BY `academic_year` DESC, FIELD(`season`, 'مهر', 'بهمن'), `id` DESC
+    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    $allTermCourses = $pdo->query("
+        SELECT * FROM `academic_term_courses`
+        ORDER BY `degree_level` ASC, `id` DESC
+    ")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($allTermCourses as $tcRow) {
+        $tId = (int)$tcRow['term_id'];
+        $deg = (string)($tcRow['degree_level'] ?? 'کاردانی');
+        if (!isset($termCoursesByTerm[$tId])) {
+            $termCoursesByTerm[$tId] = ['کاردانی' => [], 'کارشناسی' => []];
+        }
+        if (!isset($termCoursesByTerm[$tId][$deg])) {
+            $termCoursesByTerm[$tId][$deg] = [];
+        }
+        $termCoursesByTerm[$tId][$deg][] = $tcRow;
+        $totalTermCoursesCount++;
+    }
+
+    $stTermCounts = $pdo->query("
+        SELECT `academic_term_id`, COUNT(*) AS `cnt`
+        FROM `students`
+        WHERE `academic_term_id` IS NOT NULL
+        GROUP BY `academic_term_id`
+    ")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($stTermCounts as $tcCntRow) {
+        $termStudentCounts[(int)$tcCntRow['academic_term_id']] = (int)$tcCntRow['cnt'];
+    }
 } catch (Exception $e) {}
 
 // ۱۳. واکشی اطلاعات سالن بدنسازی، سانس‌ها، رزروها و تیم‌های ورزشی
@@ -2191,11 +2803,11 @@ $gymSlots = [];
 $gymBookings = [];
 $allSportsTeams = [];
 try {
-    $welfareGym = $pdo->query("SELECT * FROM `welfare_services` WHERE `category` = 'gym' LIMIT 1")->fetch();
+    $welfareGym = samad_ensure_welfare_gym($pdo);
     if ($welfareGym && !empty($welfareGym['id'])) {
         $stmtGymSlots = $pdo->prepare("
             SELECT * FROM `welfare_service_slots`
-            WHERE `service_id` = ?
+            WHERE `service_id` = ? AND `slot_date_gregorian` >= CURDATE()
             ORDER BY `slot_date_gregorian` ASC, `start_time` ASC
         ");
         $stmtGymSlots->execute([(int)$welfareGym['id']]);
@@ -2617,6 +3229,22 @@ $managerPermissionsMap = [];
 foreach ($managers as $mRow) {
     $managerPermissionsMap[(string)$mRow['national_id']] = samad_get_effective_permissions($pdo, (string)$mRow['national_id'], 'manager');
 }
+
+$dormGraphBridgeSession = [
+    'authenticated' => true,
+    'token' => (string)($jwtAuth['token'] ?? ''),
+    'role' => 'manager',
+    'sub' => (string)($jwtAuth['sub'] ?? ''),
+    'name' => (string)($jwtAuth['name'] ?? ($_SESSION['admin_name'] ?? 'مدیر ارشد')),
+    'jti' => (string)($jwtAuth['jti'] ?? ''),
+    'exp' => (int)($jwtAuth['exp'] ?? 0),
+    'permissions' => is_array($jwtAuth['permissions'] ?? null) ? $jwtAuth['permissions'] : [],
+];
+
+// آزادسازی قفل فایل سشن قبل از ارسال خروجی HTML و بارگذاری iframe گراف مدیریت
+if (session_status() === PHP_SESSION_ACTIVE) {
+    @session_write_close();
+}
 ?>
 <!DOCTYPE html>
 <html lang="fa" dir="rtl">
@@ -2626,7 +3254,7 @@ foreach ($managers as $mRow) {
     <title>پیشخوان مدیریت - دانشگاه ملی مهارت واحد پسران نیشابور</title>
     <link rel="stylesheet" href="assets/fonts/fonts.css">
     <link rel="stylesheet" href="assets/tailwind/tailwind.css">
-    <link rel="stylesheet" href="assets/portal-theme.css">
+    <link rel="stylesheet" href="assets/portal-theme.css?v=<?= @filemtime(__DIR__ . '/assets/portal-theme.css') ?: '3' ?>">
     <style>
         body { font-family: 'Vazirmatn', sans-serif; }
         @media print {
@@ -2644,7 +3272,7 @@ foreach ($managers as $mRow) {
         <!-- Logo & Branding -->
         <div class="p-5 border-b border-slate-800 flex items-center justify-between">
             <div class="flex items-center gap-3">
-                <div class="w-10 h-10 rounded-2xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-indigo-700 flex items-center justify-center font-black text-white text-base shadow-lg shadow-indigo-500/20 border border-indigo-400/30">
+                <div id="sidebarBrandBadge" class="w-10 h-10 rounded-2xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-indigo-700 flex items-center justify-center font-black text-white text-base shadow-lg shadow-indigo-500/20 border border-indigo-400/30">
                     صمد
                 </div>
                 <div>
@@ -2656,7 +3284,7 @@ foreach ($managers as $mRow) {
         </div>
 
         <!-- Manager Quick Profile Snapshot -->
-        <div class="p-4 mx-3 my-3 bg-gradient-to-br from-slate-900 to-indigo-950/40 rounded-2xl border border-slate-800 shadow-sm">
+        <div id="sidebarManagerProfileCard" class="p-4 mx-3 my-3 bg-slate-900/90 rounded-2xl border border-slate-800">
             <div class="flex items-center gap-3">
                 <div class="w-10 h-10 rounded-xl bg-indigo-600/30 border border-indigo-500/40 flex items-center justify-center text-indigo-300 font-bold">
                     👨‍💼
@@ -2685,7 +3313,7 @@ foreach ($managers as $mRow) {
                     <span>🎓</span>
                     <span>پذیرش جدید (جدول منبع)</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
                     <?= count($admittedStudents) ?>
                 </span>
             </button>
@@ -2698,7 +3326,7 @@ foreach ($managers as $mRow) {
                     <span>متقاضیان خوابگاه (صف اسکان)</span>
                 </div>
                 <?php if (count($unhousedStudents) > 0): ?>
-                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 font-mono">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
                         <?= count($unhousedStudents) ?>
                     </span>
                 <?php endif; ?>
@@ -2711,7 +3339,7 @@ foreach ($managers as $mRow) {
                     <span>🏢</span>
                     <span>مدیریت اتاق‌ها و طبقات</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300">
                     <?= count($allRooms) ?>
                 </span>
             </button>
@@ -2723,7 +3351,7 @@ foreach ($managers as $mRow) {
                     <span>🗺️</span>
                     <span>نقشه تعاملی خوابگاه‌ها (Graph)</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-500/20 text-teal-300 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-500/20 text-teal-300">
                     SRS v1.0
                 </span>
             </button>
@@ -2735,7 +3363,7 @@ foreach ($managers as $mRow) {
                     <span>🛋</span>
                     <span>امکانات و تجهیزات اتاق‌ها</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300">
                     <?= count(array_filter($allRooms, fn($r) => !empty($r['is_completed']))) ?>/<?= count($allRooms) ?>
                 </span>
             </button>
@@ -2748,11 +3376,11 @@ foreach ($managers as $mRow) {
                     <span>کارتابل خرابی و فاکتورها</span>
                 </div>
                 <?php if ($pendingMaintCount > 0): ?>
-                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30 font-mono animate-pulse">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30 animate-pulse">
                         <?= $pendingMaintCount ?> اقدام
                     </span>
                 <?php else: ?>
-                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 font-mono">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400">
                         <?= count($maintenanceReports) ?>
                     </span>
                 <?php endif; ?>
@@ -2765,7 +3393,7 @@ foreach ($managers as $mRow) {
                     <span>✨</span>
                     <span>ارزیابی نظافت و رتبه‌بندی</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">
                     <?= $overallCleanlinessScore ?>/۴
                 </span>
             </button>
@@ -2777,7 +3405,7 @@ foreach ($managers as $mRow) {
                     <span>🛏</span>
                     <span>دانشجویان ساکن و تغییر اتاق</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/20 text-indigo-300 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/20 text-indigo-300">
                     <?= count($housedAllocations) ?>
                 </span>
             </button>
@@ -2790,11 +3418,11 @@ foreach ($managers as $mRow) {
                     <span>درخواست‌های اقامت میهمان</span>
                 </div>
                 <?php if ($guestPendingCount > 0): ?>
-                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 font-mono tabular-nums">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 tabular-nums">
                         <?= $guestPendingCount ?>
                     </span>
                 <?php else: ?>
-                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 font-mono tabular-nums">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 tabular-nums">
                         <?= count($guestDormRequests) ?>
                     </span>
                 <?php endif; ?>
@@ -2819,7 +3447,7 @@ foreach ($managers as $mRow) {
                     <span>🛡</span>
                     <span>مدیریت سرپرستان و شیفت‌ها</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300">
                     <?= count($supervisors) + count($managers) ?>
                 </span>
             </button>
@@ -2831,7 +3459,7 @@ foreach ($managers as $mRow) {
                     <span>🏆</span>
                     <span>جشنواره‌ها و داوطلبان</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-yellow-500/20 text-yellow-300 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-yellow-500/20 text-yellow-300">
                     <?= count($studentFestivals) ?>
                 </span>
             </button>
@@ -2843,7 +3471,7 @@ foreach ($managers as $mRow) {
                     <span>✨</span>
                     <span>بانک مهارت‌ها (جستجوی زنده)</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-500/20 text-purple-300 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-500/20 text-purple-300">
                     <?= count($studentSkillsList) ?>
                 </span>
             </button>
@@ -2855,8 +3483,20 @@ foreach ($managers as $mRow) {
                     <span>🏋️</span>
                     <span>خدمات رفاهی و سالن بدنسازی</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 font-mono">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">
                     <?= count($gymSlots) ?> سانس
+                </span>
+            </button>
+            <?php endif; ?>
+
+            <?php if (in_array('academic_terms', $allowedManagerTabs, true)): ?>
+            <button type="button" onclick="switchTab('academic_terms')" id="nav-academic_terms" class="tab-nav-btn w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer text-slate-400 hover:text-white hover:bg-slate-800/60">
+                <div class="flex items-center gap-2.5">
+                    <span>🗓️</span>
+                    <span>مدیریت فصول تحصیلی</span>
+                </div>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-500/20 text-teal-300 border border-teal-500/30">
+                    <?= count($academicTerms) ?> ترم
                 </span>
             </button>
             <?php endif; ?>
@@ -2867,7 +3507,7 @@ foreach ($managers as $mRow) {
                     <span>🔐</span>
                     <span>مدیریت دسترسی و توکن (JWT)</span>
                 </div>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/20 text-indigo-300 font-mono tabular-nums">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/20 text-indigo-300 tabular-nums">
                     <?= $jwtActiveCount ?> فعال
                 </span>
             </button>
@@ -2885,7 +3525,7 @@ foreach ($managers as $mRow) {
     <!-- ===================== MAIN CONTENT WRAPPER ===================== -->
     <main class="flex-1 flex flex-col min-w-0 bg-[#0b0f19] overflow-y-auto">
         <!-- Top Navbar -->
-        <header class="h-16 px-4 sm:px-6 bg-[#0f172a]/90 backdrop-blur-md border-b border-slate-800 flex items-center justify-between sticky top-0 z-20 no-print flex-wrap gap-2">
+        <header class="min-h-16 py-2 px-4 sm:px-6 bg-[#0f172a]/90 backdrop-blur-md border-b border-slate-800 flex items-center justify-between sticky top-0 z-20 no-print flex-wrap gap-2">
             <div class="flex items-center gap-3">
                 <button type="button" onclick="toggleSidebarMobile()" class="md:hidden p-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white cursor-pointer text-sm">
                     ☰
@@ -2894,7 +3534,7 @@ foreach ($managers as $mRow) {
             </div>
             <div class="flex items-center gap-2 sm:gap-3 flex-wrap">
                 <?php if (in_array('authjwt', $allowedManagerTabs, true)): ?>
-                <button type="button" onclick="switchTab('authjwt')" class="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-indigo-300 border border-slate-700 text-[11px] font-mono tabular-nums rounded-xl transition-all hidden lg:flex items-center gap-1.5 cursor-pointer" title="وضعیت توکن احراز هویت JWT">
+                <button type="button" onclick="switchTab('authjwt')" class="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-indigo-300 border border-slate-700 text-[11px] tabular-nums rounded-xl transition-all hidden lg:flex items-center gap-1.5 cursor-pointer" title="وضعیت توکن احراز هویت JWT">
                     <span>JWT:</span>
                     <span><?= htmlspecialchars(substr($jwtAuth['jti'], 0, 8)) ?></span>
                     <span class="text-slate-500">·</span>
@@ -2941,19 +3581,19 @@ foreach ($managers as $mRow) {
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                     <div class="bg-[#1e293b]/70 border border-slate-800 rounded-2xl p-5 shadow-lg">
                         <span class="text-xs text-slate-400 block mb-1">دانشجویان اسکان‌یافته</span>
-                        <span class="text-2xl font-black text-white font-mono"><?= count($housedAllocations) ?> نفر</span>
+                        <span class="text-2xl font-black text-white"><?= count($housedAllocations) ?> نفر</span>
                         <span class="text-[11px] text-indigo-400 block mt-2">از کل ظرفیت خوابگاه صمد</span>
                     </div>
 
                     <div class="bg-[#1e293b]/70 border border-slate-800 rounded-2xl p-5 shadow-lg">
                         <span class="text-xs text-slate-400 block mb-1">متقاضیان در انتظار اسکان</span>
-                        <span class="text-2xl font-black text-amber-400 font-mono"><?= count($unhousedStudents) ?> نفر</span>
+                        <span class="text-2xl font-black text-amber-400"><?= count($unhousedStudents) ?> نفر</span>
                         <span class="text-[11px] text-amber-300/80 block mt-2">نیازمند تخصیص فوری اتاق</span>
                     </div>
 
                     <div class="bg-[#1e293b]/70 border border-slate-800 rounded-2xl p-5 shadow-lg">
                         <span class="text-xs text-slate-400 block mb-1">کل اتاق‌های فعال خوابگاه</span>
-                        <span class="text-2xl font-black text-emerald-400 font-mono">
+                        <span class="text-2xl font-black text-emerald-400">
                             <?= count(array_filter($allRooms, fn($r) => $r['is_active'])) ?> اتاق
                         </span>
                         <span class="text-[11px] text-emerald-300/80 block mt-2">در طبقات همکف، ۱ و ۲</span>
@@ -2961,13 +3601,13 @@ foreach ($managers as $mRow) {
 
                     <div class="bg-[#1e293b]/70 border border-slate-800 rounded-2xl p-5 shadow-lg">
                         <span class="text-xs text-slate-400 block mb-1">درصد حضور در آخرین سرشماری</span>
-                        <span class="text-2xl font-black text-rose-400 font-mono">٪<?= $pPercent ?></span>
+                        <span class="text-2xl font-black text-rose-400">٪<?= $pPercent ?></span>
                         <span class="text-[11px] text-rose-300/80 block mt-2"><?= $pCount ?> حاضر از <?= $totalResidents ?> نفر</span>
                     </div>
                 </div>
 
                 <!-- وضعیت طبقات -->
-                <div class="bg-[#1e293b]/50 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+                <div id="overviewFloorStatusSection" class="bg-[#1e293b]/50 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
                     <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                         <h3 class="text-sm font-bold text-white">وضعیت طبقات ساختمان خوابگاه مرکزی صمد (همکف، ۱ و ۲)</h3>
                         <?php if (in_array('rooms', $allowedManagerTabs, true)): ?>
@@ -2977,16 +3617,16 @@ foreach ($managers as $mRow) {
 
                     <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <?php foreach ($floorStats as $flName => $st): ?>
-                            <div class="p-4 bg-slate-900/80 border border-slate-800 rounded-xl space-y-3">
+                            <div class="floor-status-card p-4 bg-slate-900/80 border border-slate-800 rounded-xl space-y-3">
                                 <div class="flex justify-between items-center">
                                     <span class="text-sm font-bold text-white"><?= $flName ?></span>
-                                    <span class="px-2 py-0.5 bg-indigo-500/20 text-indigo-300 text-xs font-bold rounded font-mono"><?= $st['total'] ?> اتاق</span>
+                                    <span class="px-2 py-0.5 bg-indigo-500/20 text-indigo-300 text-xs font-bold rounded"><?= $st['total'] ?> اتاق</span>
                                 </div>
                                 <div class="grid grid-cols-2 gap-2 text-xs">
-                                    <div class="p-2 bg-slate-800/60 rounded">اتاق فعال: <strong class="text-emerald-400 font-mono"><?= $st['active'] ?></strong></div>
-                                    <div class="p-2 bg-slate-800/60 rounded">اتاق غیرفعال: <strong class="text-rose-400 font-mono"><?= $st['inactive'] ?></strong></div>
-                                    <div class="p-2 bg-slate-800/60 rounded">ساکنین: <strong class="text-indigo-300 font-mono"><?= $st['occupied'] ?></strong></div>
-                                    <div class="p-2 bg-slate-800/60 rounded">ظرفیت کل: <strong class="text-amber-400 font-mono"><?= $st['capacity'] ?></strong></div>
+                                    <div class="floor-stat-pill p-2 bg-slate-800/60 border border-slate-700/60 rounded">اتاق فعال: <strong class="text-emerald-400"><?= $st['active'] ?></strong></div>
+                                    <div class="floor-stat-pill p-2 bg-slate-800/60 border border-slate-700/60 rounded">اتاق غیرفعال: <strong class="text-rose-400"><?= $st['inactive'] ?></strong></div>
+                                    <div class="floor-stat-pill p-2 bg-slate-800/60 border border-slate-700/60 rounded">ساکنین: <strong class="text-indigo-300"><?= $st['occupied'] ?></strong></div>
+                                    <div class="floor-stat-pill p-2 bg-slate-800/60 border border-slate-700/60 rounded">ظرفیت کل: <strong class="text-amber-400"><?= $st['capacity'] ?></strong></div>
                                 </div>
                             </div>
                         <?php endforeach; ?>
@@ -3002,17 +3642,17 @@ foreach ($managers as $mRow) {
                                 <span>کارتابل خرابی و تعمیرات</span>
                             </span>
                             <?php if ($pendingMaintCount > 0): ?>
-                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30 font-mono animate-pulse">
+                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30 animate-pulse">
                                     <?= $pendingMaintCount ?> نیازمند اقدام
                                 </span>
                             <?php else: ?>
-                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 font-mono">
+                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300">
                                     وضعیت پایدار ✓
                                 </span>
                             <?php endif; ?>
                         </div>
                         <div class="space-y-1">
-                            <span class="text-2xl font-black text-white font-mono"><?= number_format($totalMaintenanceCost) ?> <span class="text-xs font-normal text-slate-400">ریال</span></span>
+                            <span class="text-2xl font-black text-white"><?= number_format($totalMaintenanceCost) ?> <span class="text-xs font-normal text-slate-400">ریال</span></span>
                             <span class="text-[11px] text-slate-400 block">کل هزینه‌های فاکتور شده تعمیر و تجهیز</span>
                         </div>
                         <div class="pt-2 border-t border-slate-800 flex items-center justify-between">
@@ -3031,12 +3671,12 @@ foreach ($managers as $mRow) {
                                 <span>✨</span>
                                 <span>کیفیت نظافت شبانه</span>
                             </span>
-                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono">
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
                                 میانگین <?= $overallCleanlinessScore ?> از ۴.۰
                             </span>
                         </div>
                         <div class="space-y-1">
-                            <span class="text-2xl font-black text-emerald-400 font-mono"><?= round(($overallCleanlinessScore / 4) * 100) ?>٪</span>
+                            <span class="text-2xl font-black text-emerald-400"><?= round(($overallCleanlinessScore / 4) * 100) ?>٪</span>
                             <span class="text-[11px] text-slate-400 block">شاخص بهداشت و پاکیزگی خوابگاه صمد</span>
                         </div>
                         <div class="pt-2 border-t border-slate-800 flex items-center justify-between">
@@ -3056,12 +3696,12 @@ foreach ($managers as $mRow) {
                                 <span>امکانات و تجهیزات اتاق‌ها</span>
                             </span>
                             <?php $completedCount = count(array_filter($allRooms, fn($r) => !empty($r['is_completed']))); ?>
-                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 font-mono">
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
                                 <?= $completedCount ?> از <?= count($allRooms) ?> تکمیل
                             </span>
                         </div>
                         <div class="space-y-1">
-                            <span class="text-2xl font-black text-amber-400 font-mono"><?= count($allRooms) > 0 ? round(($completedCount / count($allRooms)) * 100) : 0 ?>٪</span>
+                            <span class="text-2xl font-black text-amber-400"><?= count($allRooms) > 0 ? round(($completedCount / count($allRooms)) * 100) : 0 ?>٪</span>
                             <span class="text-[11px] text-slate-400 block">درصد اتاق‌های دارای شناسنامه تجهیزات</span>
                         </div>
                         <div class="pt-2 border-t border-slate-800 flex items-center justify-between">
@@ -3091,11 +3731,11 @@ foreach ($managers as $mRow) {
                         <input type="hidden" name="action_add_admitted" value="1">
                         <div>
                             <label class="block text-slate-300 font-semibold mb-1">کد ملی ده رقمی *</label>
-                            <input type="text" name="national_id" maxlength="10" placeholder="مثال: 0098765432" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl font-mono outline-none focus:border-cyan-500">
+                            <input type="text" name="national_id" maxlength="10" placeholder="مثال: 0098765432" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl outline-none focus:border-cyan-500">
                         </div>
                         <div>
                             <label class="block text-slate-300 font-semibold mb-1">شماره دانشجویی *</label>
-                            <input type="text" name="student_id" placeholder="مثال: 4012130099" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl font-mono outline-none focus:border-cyan-500">
+                            <input type="text" name="student_id" placeholder="مثال: 4012130099" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl outline-none focus:border-cyan-500">
                         </div>
                         <div>
                             <label class="block text-slate-300 font-semibold mb-1">نام و نام خانوادگی *</label>
@@ -3127,7 +3767,7 @@ foreach ($managers as $mRow) {
                             <h3 class="text-sm font-bold text-white">فهرست پذیرفته‌شدگان آزمون در پایگاه داده (admitted_students)</h3>
                             <p class="text-[11px] text-slate-400 mt-0.5">امکان جستجوی سریع بر اساس کدملی، شماره دانشجویی، نام یا رشته</p>
                         </div>
-                        <span class="px-2.5 py-1 bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 rounded-full text-xs font-bold font-mono">
+                        <span class="px-2.5 py-1 bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 rounded-full text-xs font-bold">
                             <?= count($admittedStudents) ?> داوطلب
                         </span>
                     </div>
@@ -3153,10 +3793,10 @@ foreach ($managers as $mRow) {
                             <tbody class="divide-y divide-slate-800">
                                 <?php foreach ($admittedStudents as $idx => $adm): ?>
                                     <tr class="hover:bg-slate-800/40 admitted-row" data-search="<?= htmlspecialchars(strtolower($adm['full_name'] . ' ' . $adm['national_id'] . ' ' . $adm['student_id'] . ' ' . $adm['field_of_study'])) ?>">
-                                        <td class="p-3 font-mono text-slate-400"><?= $idx + 1 ?></td>
+                                        <td class="p-3 text-slate-400"><?= $idx + 1 ?></td>
                                         <td class="p-3 font-bold text-white"><?= htmlspecialchars($adm['full_name']) ?></td>
-                                        <td class="p-3 font-mono text-cyan-300"><?= htmlspecialchars($adm['national_id']) ?></td>
-                                        <td class="p-3 font-mono text-amber-300 font-bold"><?= htmlspecialchars($adm['student_id']) ?></td>
+                                        <td class="p-3 text-cyan-300"><?= htmlspecialchars($adm['national_id']) ?></td>
+                                        <td class="p-3 text-amber-300 font-bold"><?= htmlspecialchars($adm['student_id']) ?></td>
                                         <td class="p-3">
                                             <span class="block text-slate-200"><?= htmlspecialchars($adm['field_of_study']) ?></span>
                                             <span class="text-[10px] text-slate-400"><?= htmlspecialchars($adm['campus']) ?></span>
@@ -3199,7 +3839,7 @@ foreach ($managers as $mRow) {
                                     🗑 حذف کامل انتخاب‌شده‌ها (<span id="unhousedSelectedCount">0</span>)
                                 </button>
                             <?php endif; ?>
-                            <span class="px-2.5 py-1 bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded-full text-xs font-bold font-mono">
+                            <span class="px-2.5 py-1 bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded-full text-xs font-bold">
                                 <?= count($unhousedStudents) ?> متقاضی
                             </span>
                         </div>
@@ -3254,7 +3894,7 @@ foreach ($managers as $mRow) {
                                                 </td>
                                             <?php endif; ?>
                                             <td class="p-3 font-bold text-white"><?= htmlspecialchars($std['full_name']) ?></td>
-                                            <td class="p-3 font-mono">
+                                            <td class="p-3">
                                                 <span class="text-indigo-400 font-bold block"><?= htmlspecialchars($std['student_id']) ?></span>
                                                 <span class="text-cyan-300 text-[10px]"><?= htmlspecialchars($std['national_id']) ?></span>
                                             </td>
@@ -3289,7 +3929,7 @@ foreach ($managers as $mRow) {
             <!-- ===================== TAB: DORMITORY GRAPH (مدیر دانشگاه) ===================== -->
             <?php if (in_array('dormgraph', $allowedManagerTabs, true)): ?>
             <div id="tab-dormgraph" class="tab-pane hidden space-y-6">
-                <div class="bg-[#1e293b]/70 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-5">
+                <div class="always-dark-graph bg-[#1e293b]/70 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-5">
                     <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-slate-800 pb-4">
                         <div>
                             <div class="flex items-center gap-2">
@@ -3304,7 +3944,7 @@ foreach ($managers as $mRow) {
                         </div>
 
                         <div class="flex items-center gap-2 text-xs flex-wrap">
-                            <button type="button" onclick="const f = document.getElementById('manager-dorm-graph-iframe'); if (f) f.src = f.src;" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer">
+                            <button type="button" onclick="reloadManagerDormGraph()" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer">
                                 🔄 همگام‌سازی مجدد با پایگاه‌داده
                             </button>
                             <a href="dorm_graph/index.html?mode=php&role=manager" target="_blank" class="px-3 py-1.5 bg-gradient-to-r from-teal-600 to-indigo-600 hover:from-teal-500 hover:to-indigo-500 text-white rounded-xl text-xs font-bold shadow-md transition-all flex items-center gap-1.5 cursor-pointer">
@@ -3318,7 +3958,9 @@ foreach ($managers as $mRow) {
                     <div class="w-full h-[740px] rounded-2xl overflow-hidden border border-slate-800 bg-[#141414] shadow-2xl">
                         <iframe
                             id="manager-dorm-graph-iframe"
-                            src="dorm_graph/index.html?mode=php&role=manager&embed=1"
+                            data-src="dorm_graph/index.html?mode=php&role=manager&embed=1"
+                            src="about:blank"
+                            onload="postManagerDormGraphSession()"
                             title="گراف جامع مدیریت خوابگاه صمد"
                             class="w-full h-full border-0"
                         ></iframe>
@@ -3336,7 +3978,7 @@ foreach ($managers as $mRow) {
                             <h3 class="text-sm font-bold text-white">مدیریت و نظارت بر اتاق‌های خوابگاه و طبقات</h3>
                             <p class="text-[11px] text-slate-400 mt-0.5">کلیک بر روی نام اتاق جهت مشاهده کامل پرونده و عکس دانشجویان</p>
                         </div>
-                        <span class="px-2.5 py-1 bg-slate-800 text-slate-300 rounded-full text-xs font-mono"><?= count($allRooms) ?> اتاق</span>
+                        <span class="px-2.5 py-1 bg-slate-800 text-slate-300 rounded-full text-xs"><?= count($allRooms) ?> اتاق</span>
                     </div>
 
                     <!-- Floor & Status Filters and Occupant Search -->
@@ -3386,7 +4028,7 @@ foreach ($managers as $mRow) {
                                         $occStr = strtolower(trim($occStr));
                                     ?>
                                     <tr class="hover:bg-slate-800/40 room-row" data-floor="<?= htmlspecialchars($rm['floor']) ?>" data-active="<?= $rm['is_active'] ? '1' : '0' ?>" data-room="<?= htmlspecialchars($rm['room_number']) ?>" data-occupants="<?= htmlspecialchars($occStr) ?>">
-                                        <td class="p-3 font-bold font-mono text-emerald-400 text-sm">
+                                        <td class="p-3 font-bold text-emerald-400 text-sm">
                                             <button type="button" onclick="openRoomDetailsModal('<?= htmlspecialchars($rm['room_number']) ?>', '<?= htmlspecialchars($rm['floor']) ?>', <?= $rm['capacity'] ?>)" class="text-emerald-400 hover:text-emerald-300 hover:underline flex items-center gap-1 cursor-pointer" title="کلیک جهت مشاهده کامل پرونده و عکس دانشجویان این اتاق">
                                                 <span>اتاق <?= htmlspecialchars($rm['room_number']) ?></span>
                                                 <span class="text-[10px] text-emerald-400">👁</span>
@@ -3411,10 +4053,10 @@ foreach ($managers as $mRow) {
                                                 </span>
                                             <?php endif; ?>
                                         </td>
-                                        <td class="p-3 font-mono">
+                                        <td class="p-3">
                                             <span class="text-white font-bold"><?= $rm['occupied_beds'] ?></span> از <?= $rm['capacity'] ?> نفر
                                             <?php if ($rm['occupied_beds'] > $rm['capacity']): ?>
-                                                <span class="px-1.5 py-0.5 bg-rose-500/20 text-rose-300 border border-rose-500/30 rounded text-[10px] font-bold font-mono">
+                                                <span class="px-1.5 py-0.5 bg-rose-500/20 text-rose-300 border border-rose-500/30 rounded text-[10px] font-bold">
                                                     مازاد (+<?= $rm['occupied_beds'] - $rm['capacity'] ?>)
                                                 </span>
                                             <?php else: ?>
@@ -3458,7 +4100,7 @@ foreach ($managers as $mRow) {
                             <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
                                 <div>
                                     <label class="block text-slate-400 mb-1">شماره اتاق *</label>
-                                    <input type="text" name="room_number" placeholder="مثال: 105" required class="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 text-white rounded-lg font-mono">
+                                    <input type="text" name="room_number" placeholder="مثال: 105" required class="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 text-white rounded-lg">
                                 </div>
                                 <div>
                                     <label class="block text-slate-400 mb-1">طبقه استقرار *</label>
@@ -3470,7 +4112,7 @@ foreach ($managers as $mRow) {
                                 </div>
                                 <div>
                                     <label class="block text-slate-400 mb-1">ظرفیت تخت (دل‌بخواهی) *</label>
-                                    <input type="number" name="capacity" id="new_room_capacity_input" value="4" min="1" required class="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 text-white rounded-lg font-mono">
+                                    <input type="number" name="capacity" id="new_room_capacity_input" value="4" min="1" required class="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 text-white rounded-lg">
                                     <div class="flex flex-wrap gap-1 mt-1">
                                         <?php foreach ([2, 4, 6, 8, 10, 12, 16] as $cb): ?>
                                             <button type="button" onclick="document.getElementById('new_room_capacity_input').value='<?= $cb ?>'" class="px-1.5 py-0.5 rounded text-[9px] bg-slate-800 text-slate-400 hover:text-white cursor-pointer"><?= $cb ?></button>
@@ -3507,10 +4149,10 @@ foreach ($managers as $mRow) {
                         </div>
                         <?php $compCnt = count(array_filter($allRooms, fn($r) => !empty($r['is_completed']))); ?>
                         <div class="flex items-center gap-2">
-                            <span class="px-2.5 py-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-full text-xs font-mono font-bold">
+                            <span class="px-2.5 py-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-full text-xs font-bold">
                                 <?= $compCnt ?> تکمیل شده
                             </span>
-                            <span class="px-2.5 py-1 bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded-full text-xs font-mono font-bold">
+                            <span class="px-2.5 py-1 bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded-full text-xs font-bold">
                                 <?= count($allRooms) - $compCnt ?> نیازمند تکمیل
                             </span>
                         </div>
@@ -3520,17 +4162,17 @@ foreach ($managers as $mRow) {
                     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
                         <div class="p-4 bg-slate-900/80 border border-slate-800 rounded-xl space-y-1">
                             <span class="text-xs text-slate-400">کل موجودیت اتاق‌های خوابگاه</span>
-                            <span class="text-xl font-black text-white font-mono"><?= count($allRooms) ?> اتاق</span>
+                            <span class="text-xl font-black text-white"><?= count($allRooms) ?> اتاق</span>
                             <span class="text-[10px] text-slate-500 block">پوشش کامل طبقات همکف، ۱ و ۲</span>
                         </div>
                         <div class="p-4 bg-slate-900/80 border border-slate-800 rounded-xl space-y-1">
                             <span class="text-xs text-slate-400">اتاق‌های تکمیل‌شده با شناسنامه</span>
-                            <span class="text-xl font-black text-emerald-400 font-mono"><?= $compCnt ?> اتاق (<?= count($allRooms) > 0 ? round(($compCnt / count($allRooms)) * 100) : 0 ?>٪)</span>
+                            <span class="text-xl font-black text-emerald-400"><?= $compCnt ?> اتاق (<?= count($allRooms) > 0 ? round(($compCnt / count($allRooms)) * 100) : 0 ?>٪)</span>
                             <span class="text-[10px] text-emerald-400/80 block">دارای فرم تجهیزات ثبت‌شده</span>
                         </div>
                         <div class="p-4 bg-slate-900/80 border border-slate-800 rounded-xl space-y-1">
                             <span class="text-xs text-slate-400">نیازمند بازبینی و تکمیل اطلاعات</span>
-                            <span class="text-xl font-black text-amber-400 font-mono"><?= count($allRooms) - $compCnt ?> اتاق</span>
+                            <span class="text-xl font-black text-amber-400"><?= count($allRooms) - $compCnt ?> اتاق</span>
                             <span class="text-[10px] text-amber-400/80 block">فاقد مشخصات تفکیکی تجهیزات</span>
                         </div>
                     </div>
@@ -3571,7 +4213,7 @@ foreach ($managers as $mRow) {
                                     ?>
                                     <tr class="hover:bg-slate-800/40 fac-row" data-floor="<?= htmlspecialchars($rm['floor']) ?>" data-completed="<?= $isComp ? '1' : '0' ?>" data-search="<?= htmlspecialchars(strtolower($rm['room_number'] . ' ' . $rm['floor'] . ' ' . ($f['fridge_model'] ?? '') . ' ' . ($f['bed_type'] ?? '') . ' ' . ($f['tv_model'] ?? ''))) ?>">
                                         <td class="p-3">
-                                            <div class="font-bold text-white font-mono text-sm">اتاق <?= htmlspecialchars($rm['room_number']) ?></div>
+                                            <div class="font-bold text-white text-sm">اتاق <?= htmlspecialchars($rm['room_number']) ?></div>
                                             <span class="text-[10px] text-slate-400"><?= htmlspecialchars($rm['floor']) ?> | <?= $rm['capacity'] ?> تخت</span>
                                         </td>
                                         <td class="p-3">
@@ -3646,19 +4288,19 @@ foreach ($managers as $mRow) {
                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                         <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-lg">
                             <span class="text-xs text-slate-400 block mb-1">کل هزینه‌های فاکتور شده</span>
-                            <span class="text-2xl font-black text-white font-mono"><?= number_format($totalMaintenanceCost) ?></span>
+                            <span class="text-2xl font-black text-white"><?= number_format($totalMaintenanceCost) ?></span>
                             <span class="text-[11px] text-slate-400 block mt-1">ریال (ثبت شده در فاکتورها)</span>
                         </div>
 
                         <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-lg">
                             <span class="text-xs text-slate-400 block mb-1">کل گزارش‌های ارسالی</span>
-                            <span class="text-2xl font-black text-indigo-400 font-mono"><?= count($maintenanceReports) ?> مورد</span>
+                            <span class="text-2xl font-black text-indigo-400"><?= count($maintenanceReports) ?> مورد</span>
                             <span class="text-[11px] text-indigo-300/80 block mt-1">از طرف سرپرستان شیفت شب</span>
                         </div>
 
                         <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-lg">
                             <span class="text-xs text-slate-400 block mb-1">در انتظار اقدام مدیر</span>
-                            <span class="text-2xl font-black text-rose-400 font-mono <?= $pendingMaintCount > 0 ? 'animate-pulse' : '' ?>">
+                            <span class="text-2xl font-black text-rose-400 <?= $pendingMaintCount > 0 ? 'animate-pulse' : '' ?>">
                                 <?= $pendingMaintCount ?> مورد
                             </span>
                             <span class="text-[11px] text-rose-300/80 block mt-1"><?= $urgentMaintCount ?> مورد با فوریت بالا</span>
@@ -3666,7 +4308,7 @@ foreach ($managers as $mRow) {
 
                         <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-lg">
                             <span class="text-xs text-slate-400 block mb-1">رفع‌شده و مختومه</span>
-                            <span class="text-2xl font-black text-emerald-400 font-mono"><?= $resolvedMaintCount ?> مورد</span>
+                            <span class="text-2xl font-black text-emerald-400"><?= $resolvedMaintCount ?> مورد</span>
                             <span class="text-[11px] text-emerald-300/80 block mt-1">همراه با فاکتور معتبر</span>
                         </div>
                     </div>
@@ -3724,7 +4366,7 @@ foreach ($managers as $mRow) {
                                         ?>
                                         <tr class="hover:bg-slate-800/40 maint-row" data-status="<?= $isResolved ? 'resolved' : 'pending' ?>" data-urgency="<?= $isUrgent ? 'urgent' : ($isNormal ? 'normal' : 'low') ?>">
                                             <td class="p-3">
-                                                <span class="font-mono text-indigo-400 font-bold block">#<?= $rep['id'] ?></span>
+                                                <span class="text-indigo-400 font-bold block">#<?= $rep['id'] ?></span>
                                                 <span class="font-bold text-white">اتاق <?= htmlspecialchars($rep['room_number']) ?></span>
                                                 <span class="text-[10px] text-slate-400 block"><?= htmlspecialchars($rep['floor'] ?? '') ?></span>
                                             </td>
@@ -3757,7 +4399,7 @@ foreach ($managers as $mRow) {
                                             </td>
                                             <td class="p-3">
                                                 <?php if ($costRials > 0): ?>
-                                                    <span class="font-mono text-emerald-400 font-bold block"><?= number_format($costRials) ?> ریال</span>
+                                                    <span class="text-emerald-400 font-bold block"><?= number_format($costRials) ?> ریال</span>
                                                     <span class="text-[10px] text-slate-400 block">فاکتور: <?= htmlspecialchars($rep['invoice_number'] ?? '-') ?></span>
                                                     <span class="text-[10px] text-slate-400 block"><?= htmlspecialchars($rep['contractor_or_store_name'] ?? '') ?></span>
                                                 <?php else: ?>
@@ -3833,8 +4475,8 @@ foreach ($managers as $mRow) {
                         <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-lg">
                             <span class="text-xs text-slate-400 block mb-1">شاخص کلی بهداشت خوابگاه</span>
                             <div class="flex items-baseline gap-2">
-                                <span class="text-2xl font-black text-emerald-400 font-mono"><?= $overallCleanlinessScore ?></span>
-                                <span class="text-xs text-slate-400 font-mono">از ۴.۰</span>
+                                <span class="text-2xl font-black text-emerald-400"><?= $overallCleanlinessScore ?></span>
+                                <span class="text-xs text-slate-400">از ۴.۰</span>
                             </div>
                             <span class="text-[11px] text-emerald-300/80 block mt-1">معادل <?= round(($overallCleanlinessScore / 4) * 100) ?>٪ کیفیت مطلوب</span>
                         </div>
@@ -3846,19 +4488,19 @@ foreach ($managers as $mRow) {
                         ?>
                         <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-lg">
                             <span class="text-xs text-slate-400 block mb-1">اتاق‌های رتبه عالی (ممتاز)</span>
-                            <span class="text-2xl font-black text-white font-mono"><?= $excRms ?> اتاق</span>
+                            <span class="text-2xl font-black text-white"><?= $excRms ?> اتاق</span>
                             <span class="text-[11px] text-emerald-400 block mt-1">⭐⭐⭐⭐ امتیاز بالای ۳.۵</span>
                         </div>
 
                         <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-lg">
                             <span class="text-xs text-slate-400 block mb-1">اتاق‌های رتبه خوب (مطلوب)</span>
-                            <span class="text-2xl font-black text-cyan-400 font-mono"><?= $goodRms ?> اتاق</span>
+                            <span class="text-2xl font-black text-cyan-400"><?= $goodRms ?> اتاق</span>
                             <span class="text-[11px] text-cyan-300/80 block mt-1">⭐⭐⭐ امتیاز بین ۲.۷۵ تا ۳.۵</span>
                         </div>
 
                         <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-lg">
                             <span class="text-xs text-slate-400 block mb-1">نیازمند تذکر و بهبود</span>
-                            <span class="text-2xl font-black text-amber-400 font-mono"><?= $medRms ?> اتاق</span>
+                            <span class="text-2xl font-black text-amber-400"><?= $medRms ?> اتاق</span>
                             <span class="text-[11px] text-amber-300/80 block mt-1">سطح متوسط یا ضعیف</span>
                         </div>
                     </div>
@@ -3872,14 +4514,14 @@ foreach ($managers as $mRow) {
                             <button type="button" onclick="switchCleanView('history')" id="btn-clean-history" class="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 text-slate-300 hover:text-white cursor-pointer transition-all">
                                 📅 تاریخچه بازرسی‌های ثبت‌شده
                             </button>
-                            <span class="text-xs text-slate-400 font-mono mr-1"><?= count($cleanlinessRecords) ?> رکورد بازرسی</span>
+                            <span class="text-xs text-slate-400 mr-1"><?= count($cleanlinessRecords) ?> رکورد بازرسی</span>
                         </div>
                         <div class="flex items-center gap-2 flex-wrap">
                             <?php if (!empty($cleanDistinctDates)): ?>
                                 <form method="POST" class="flex items-center gap-1.5" onsubmit="return confirm('آیا از حذف تمامی گزارش‌های نظافت تاریخ انتخاب‌شده اطمینان دارید؟');">
                                     <input type="hidden" name="action_delete_date_cleanliness" value="1">
                                     <input type="hidden" name="clean_view" id="cleanDeleteDateViewInput" value="<?= htmlspecialchars($cleanViewMode) ?>">
-                                    <select name="inspection_date" class="px-2.5 py-1.5 bg-slate-900 border border-slate-700 text-white rounded-xl text-xs font-mono outline-none">
+                                    <select name="inspection_date" class="px-2.5 py-1.5 bg-slate-900 border border-slate-700 text-white rounded-xl text-xs outline-none">
                                         <?php foreach ($cleanDistinctDates as $cd): ?>
                                             <option value="<?= htmlspecialchars($cd['inspection_date']) ?>">
                                                 <?= htmlspecialchars($cd['inspection_date']) ?> (<?= (int)$cd['cnt'] ?> مورد)
@@ -3942,20 +4584,20 @@ foreach ($managers as $mRow) {
                                     <tr class="hover:bg-slate-800/40">
                                         <td class="p-3 text-center">
                                             <?php if ($rankIdx === 1): ?>
-                                                <span class="w-6 h-6 rounded-full bg-yellow-500 text-slate-950 font-black inline-flex items-center justify-center font-mono">۱</span>
+                                                <span class="w-6 h-6 rounded-full bg-yellow-500 text-slate-950 font-black inline-flex items-center justify-center">۱</span>
                                             <?php elseif ($rankIdx === 2): ?>
-                                                <span class="w-6 h-6 rounded-full bg-slate-300 text-slate-950 font-black inline-flex items-center justify-center font-mono">۲</span>
+                                                <span class="w-6 h-6 rounded-full bg-slate-300 text-slate-950 font-black inline-flex items-center justify-center">۲</span>
                                             <?php elseif ($rankIdx === 3): ?>
-                                                <span class="w-6 h-6 rounded-full bg-amber-700 text-white font-black inline-flex items-center justify-center font-mono">۳</span>
+                                                <span class="w-6 h-6 rounded-full bg-amber-700 text-white font-black inline-flex items-center justify-center">۳</span>
                                             <?php else: ?>
-                                                <span class="font-mono text-slate-400 font-bold"><?= $rankIdx ?></span>
+                                                <span class="text-slate-400 font-bold"><?= $rankIdx ?></span>
                                             <?php endif; ?>
                                         </td>
-                                        <td class="p-3 font-bold text-white font-mono text-sm">
+                                        <td class="p-3 font-bold text-white text-sm">
                                             اتاق <?= htmlspecialchars($rk['room_number']) ?>
                                             <span class="text-[10px] text-slate-400 block font-normal font-sans"><?= htmlspecialchars($rk['floor']) ?></span>
                                         </td>
-                                        <td class="p-3 font-mono font-bold text-sm text-emerald-400">
+                                        <td class="p-3 font-bold text-sm text-emerald-400">
                                             <?= $rk['avg_score'] ?> <span class="text-[10px] text-slate-400 font-normal">از ۴</span>
                                         </td>
                                         <td class="p-3">
@@ -3965,11 +4607,11 @@ foreach ($managers as $mRow) {
                                             ?>
                                             <span class="text-sm"><?= $stars ?></span>
                                         </td>
-                                        <td class="p-3 font-mono text-slate-300">
+                                        <td class="p-3 text-slate-300">
                                             <?= $rk['inspections_count'] ?> نوبت
                                         </td>
                                         <td class="p-3">
-                                            <div class="flex items-center gap-1 text-[10px] font-mono">
+                                            <div class="flex items-center gap-1 text-[10px]">
                                                 <span class="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/20" title="تعداد عالی"><?= $rk['excellent_count'] ?> عالی</span>
                                                 <span class="px-1.5 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-500/20" title="تعداد خوب"><?= $rk['good_count'] ?> خوب</span>
                                                 <span class="px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/20" title="تعداد متوسط"><?= $rk['average_count'] ?> متوسط</span>
@@ -4034,8 +4676,8 @@ foreach ($managers as $mRow) {
                                             <td class="p-3 text-center">
                                                 <input type="checkbox" class="clean-row-check rounded border-slate-600 bg-slate-900 text-rose-500 cursor-pointer" value="<?= (int)$cr['id'] ?>" onchange="updateCleanSelectedCount()">
                                             </td>
-                                            <td class="p-3 font-mono text-slate-300"><?= htmlspecialchars($cr['inspection_date']) ?></td>
-                                            <td class="p-3 font-bold text-white font-mono">اتاق <?= htmlspecialchars($cr['room_number']) ?> (<?= htmlspecialchars($cr['floor'] ?? '') ?>)</td>
+                                            <td class="p-3 text-slate-300"><?= htmlspecialchars($cr['inspection_date']) ?></td>
+                                            <td class="p-3 font-bold text-white">اتاق <?= htmlspecialchars($cr['room_number']) ?> (<?= htmlspecialchars($cr['floor'] ?? '') ?>)</td>
                                             <td class="p-3">
                                                 <?php
                                                     $cg = $cr['grade'] ?? $cr['cleanliness_grade'] ?? '';
@@ -4076,7 +4718,7 @@ foreach ($managers as $mRow) {
                             <h3 class="text-sm font-bold text-white">فهرست دانشجویان اسکان‌یافته و مدیریت میهمانان</h3>
                             <p class="text-[11px] text-slate-400 mt-0.5">کلیک بر روی نام دانشجو جهت مشاهده و چاپ کارت دانشجویی هوشمند</p>
                         </div>
-                        <span class="px-2.5 py-1 bg-indigo-500/20 text-indigo-300 rounded-full text-xs font-mono font-bold">
+                        <span class="px-2.5 py-1 bg-indigo-500/20 text-indigo-300 rounded-full text-xs font-bold">
                             <?= count($housedAllocations) ?> دانشجو
                         </span>
                     </div>
@@ -4104,10 +4746,10 @@ foreach ($managers as $mRow) {
                                         <td class="p-3">
                                             <button type="button" onclick='openStudentCardFromAlloc(<?= json_encode($alloc, JSON_UNESCAPED_UNICODE) ?>)' class="font-bold text-white hover:text-indigo-400 hover:underline flex items-center gap-1.5 cursor-pointer" title="مشاهده و چاپ کارت هوشمند دانشجویی">
                                                 <span><?= htmlspecialchars($alloc['full_name']) ?></span>
-                                                <span class="text-[10px] text-indigo-400 font-mono px-1 py-0.5 bg-indigo-500/20 rounded">🪪 کارت</span>
+                                                <span class="text-[10px] text-indigo-400 px-1 py-0.5 bg-indigo-500/20 rounded">🪪 کارت</span>
                                             </button>
                                         </td>
-                                        <td class="p-3 font-mono">
+                                        <td class="p-3">
                                             <span class="text-indigo-400 font-bold block"><?= htmlspecialchars($alloc['student_id']) ?></span>
                                             <span class="text-cyan-300 text-[10px]"><?= htmlspecialchars($alloc['national_id']) ?></span>
                                         </td>
@@ -4123,7 +4765,7 @@ foreach ($managers as $mRow) {
                                         <td class="p-3">
                                             <?php if ($alloc['dorm_status'] === 'میهمان'): ?>
                                                 <div class="space-y-1">
-                                                    <span class="text-amber-300 font-mono font-bold block">
+                                                    <span class="text-amber-300 font-bold block">
                                                         ⏱ <?= htmlspecialchars($alloc['guest_days_remaining'] ?? 7) ?> روز باقی‌مانده (از <?= htmlspecialchars($alloc['guest_days_total'] ?? 7) ?>)
                                                     </span>
                                                     <form method="POST" class="inline">
@@ -4146,7 +4788,18 @@ foreach ($managers as $mRow) {
                                             <?php endif; ?>
                                         </td>
                                         <td class="p-3 text-center">
-                                            <div class="flex items-center justify-center gap-1.5">
+                                            <div class="flex items-center justify-center gap-1.5 flex-wrap">
+                                                <button type="button" onclick='openStudentRecoveryModal(<?= json_encode([
+                                                    "student_id" => $alloc["student_id"],
+                                                    "national_id" => $alloc["national_id"],
+                                                    "full_name" => $alloc["full_name"],
+                                                    "room_number" => $alloc["room_number"],
+                                                    "floor" => $alloc["floor"],
+                                                    "campus" => $alloc["campus"] ?? "",
+                                                    "field_of_study" => $alloc["field_of_study"] ?? ""
+                                                ], JSON_UNESCAPED_UNICODE | JSON_HEX_APOS | JSON_HEX_QUOT) ?>)' class="px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-white border border-amber-500/40 rounded-lg text-[10px] font-bold transition-all cursor-pointer" title="صدور رمز عبور جدید و چاپ برگه اطلاعات ورود">
+                                                    🔑 چاپ نام کاربری و رمز
+                                                </button>
                                                 <button type="button" onclick="openEditDormModal('<?= htmlspecialchars($alloc['student_id']) ?>', '<?= htmlspecialchars($alloc['room_id']) ?>', '<?= htmlspecialchars($alloc['dorm_status']) ?>', '<?= htmlspecialchars($alloc['guest_days_remaining'] ?? 7) ?>')" class="px-2.5 py-1 bg-indigo-600/30 hover:bg-indigo-600 text-indigo-300 hover:text-white rounded-lg text-[10px] font-bold transition-all cursor-pointer">
                                                     تغییر اتاق / وضعیت
                                                 </button>
@@ -4183,10 +4836,10 @@ foreach ($managers as $mRow) {
                             </p>
                         </div>
                         <div class="flex items-center gap-2 shrink-0">
-                            <span class="px-2.5 py-1 bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded-full text-xs font-mono font-bold tabular-nums">
+                            <span class="px-2.5 py-1 bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded-full text-xs font-bold tabular-nums">
                                 <?= $guestPendingCount ?> در انتظار بررسی
                             </span>
-                            <span class="px-2.5 py-1 bg-slate-800 text-slate-300 rounded-full text-xs font-mono font-bold tabular-nums">
+                            <span class="px-2.5 py-1 bg-slate-800 text-slate-300 rounded-full text-xs font-bold tabular-nums">
                                 کل: <?= count($guestDormRequests) ?>
                             </span>
                         </div>
@@ -4229,13 +4882,13 @@ foreach ($managers as $mRow) {
                                         <tr class="hover:bg-slate-800/40 guest-req-row" data-status="<?= htmlspecialchars($gStatus) ?>" data-search="<?= htmlspecialchars($sText) ?>">
                                             <td class="p-3 align-top">
                                                 <div class="font-bold text-white"><?= htmlspecialchars((string)($gdr['student_full_name'] ?? '')) ?></div>
-                                                <div class="text-[11px] font-mono text-indigo-300 mt-0.5 tabular-nums">
+                                                <div class="text-[11px] text-indigo-300 mt-0.5 tabular-nums">
                                                     <?= htmlspecialchars((string)$gdr['student_id']) ?> · <?= htmlspecialchars((string)($gdr['student_national_id'] ?? '')) ?>
                                                 </div>
                                                 <div class="text-[10px] text-slate-400 mt-0.5">
                                                     <?= htmlspecialchars((string)($gdr['student_field'] ?? '-')) ?>
                                                     <?php if (!empty($gdr['student_mobile'])): ?>
-                                                        · <span class="font-mono"><?= htmlspecialchars((string)$gdr['student_mobile']) ?></span>
+                                                        · <span><?= htmlspecialchars((string)$gdr['student_mobile']) ?></span>
                                                     <?php endif; ?>
                                                 </div>
                                             </td>
@@ -4256,14 +4909,14 @@ foreach ($managers as $mRow) {
                                             </td>
                                             <td class="p-3 align-top max-w-sm">
                                                 <p class="text-slate-200 leading-relaxed whitespace-pre-line text-[11px]"><?= htmlspecialchars((string)($gdr['problem_description'] ?? '')) ?></p>
-                                                <span class="text-[10px] text-slate-500 font-mono block mt-1">ثبت: <?= htmlspecialchars((string)($gdr['created_at'] ?? '')) ?></span>
+                                                <span class="text-[10px] text-slate-500 block mt-1">ثبت: <?= htmlspecialchars((string)($gdr['created_at'] ?? '')) ?></span>
                                                 <?php if (!empty($gdr['manager_note'])): ?>
                                                     <div class="mt-1.5 p-2 rounded-lg bg-slate-900/90 border border-slate-700 text-[10px] text-slate-300">
                                                         <strong class="text-indigo-300">یادداشت مدیر:</strong> <?= htmlspecialchars((string)$gdr['manager_note']) ?>
                                                     </div>
                                                 <?php endif; ?>
                                             </td>
-                                            <td class="p-3 text-center align-top font-mono font-bold text-amber-300 tabular-nums whitespace-nowrap">
+                                            <td class="p-3 text-center align-top font-bold text-amber-300 tabular-nums whitespace-nowrap">
                                                 <?= intval($gdr['requested_days'] ?? 7) ?> روز
                                             </td>
                                             <td class="p-3 text-center align-top">
@@ -4325,26 +4978,26 @@ foreach ($managers as $mRow) {
             <?php if (in_array('attendance', $allowedManagerTabs, true)): ?>
             <div id="tab-attendance" class="tab-pane hidden space-y-6">
                 <!-- Attendance Metrics Bar -->
-                <div class="grid grid-cols-2 sm:grid-cols-5 gap-3.5 no-print">
+                <div id="attendanceMetricsGrid" class="grid grid-cols-2 sm:grid-cols-5 gap-3.5 no-print">
                     <div class="p-4 bg-[#1e293b]/70 border border-slate-800 rounded-2xl">
                         <span class="text-[11px] text-slate-400 block mb-1">کل دانشجویان</span>
-                        <span class="text-xl font-black text-white font-mono"><?= $totalResidents ?></span>
+                        <span class="text-xl font-black text-white"><?= $totalResidents ?></span>
                     </div>
                     <div class="p-4 bg-emerald-950/40 border border-emerald-500/30 rounded-2xl">
                         <span class="text-[11px] text-emerald-400 block mb-1">حاضر در اتاق</span>
-                        <span class="text-xl font-black text-emerald-400 font-mono"><?= $pCount ?></span>
+                        <span class="text-xl font-black text-emerald-400"><?= $pCount ?></span>
                     </div>
                     <div class="p-4 bg-rose-950/40 border border-rose-500/30 rounded-2xl">
                         <span class="text-[11px] text-rose-400 block mb-1">غایب</span>
-                        <span class="text-xl font-black text-rose-400 font-mono"><?= $aCount ?></span>
+                        <span class="text-xl font-black text-rose-400"><?= $aCount ?></span>
                     </div>
                     <div class="p-4 bg-amber-950/40 border border-amber-500/30 rounded-2xl">
                         <span class="text-[11px] text-amber-400 block mb-1">مرخصی</span>
-                        <span class="text-xl font-black text-amber-400 font-mono"><?= $lCount ?></span>
+                        <span class="text-xl font-black text-amber-400"><?= $lCount ?></span>
                     </div>
                     <div class="p-4 bg-indigo-950/40 border border-indigo-500/30 rounded-2xl">
                         <span class="text-[11px] text-indigo-400 block mb-1">درصد حضور</span>
-                        <span class="text-xl font-black text-indigo-300 font-mono">٪<?= $pPercent ?></span>
+                        <span class="text-xl font-black text-indigo-300">٪<?= $pPercent ?></span>
                     </div>
                 </div>
 
@@ -4376,7 +5029,7 @@ foreach ($managers as $mRow) {
                             </button>
                             <form method="GET" class="flex items-center gap-2">
                                 <input type="hidden" name="tab" value="attendance">
-                                <input type="date" name="att_date" value="<?= htmlspecialchars($attendance_date) ?>" onchange="this.form.submit()" class="px-3 py-1.5 bg-slate-900 border border-slate-700 text-white rounded-xl text-xs font-mono">
+                                <input type="date" name="att_date" value="<?= htmlspecialchars($attendance_date) ?>" onchange="this.form.submit()" class="px-3 py-1.5 bg-slate-900 border border-slate-700 text-white rounded-xl text-xs">
                             </form>
                             <button type="button" onclick="openBatchPrintModal()" class="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all shadow-md cursor-pointer">
                                 چاپ گزارش کلی سرشماری 🖨
@@ -4388,17 +5041,17 @@ foreach ($managers as $mRow) {
                     <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-900/60 border border-slate-800 rounded-xl p-3">
                         <div class="flex items-center gap-3 flex-wrap text-xs">
                             <span class="text-slate-300">
-                                رکوردهای ثبت‌شده تاریخ <span class="font-mono font-bold text-indigo-300"><?= htmlspecialchars($attendance_date) ?></span>:
-                                <strong class="font-mono text-white"><?= $attDateSavedCount ?> مورد</strong>
+                                رکوردهای ثبت‌شده تاریخ <span class="font-bold text-indigo-300"><?= htmlspecialchars($attendance_date) ?></span>:
+                                <strong class="text-white"><?= $attDateSavedCount ?> مورد</strong>
                             </span>
                             <span class="text-slate-600">|</span>
                             <span class="text-slate-400">
-                                کل سوابق ذخیره‌شده: <strong class="font-mono text-slate-200"><?= $attTotalSavedCount ?> رکورد</strong>
+                                کل سوابق ذخیره‌شده: <strong class="text-slate-200"><?= $attTotalSavedCount ?> رکورد</strong>
                             </span>
                             <?php if (!empty($attRecordedDates)): ?>
                                 <form method="GET" class="flex items-center gap-1.5">
                                     <input type="hidden" name="tab" value="attendance">
-                                    <select name="att_date" onchange="this.form.submit()" class="px-2.5 py-1 bg-slate-900 border border-slate-700 text-slate-200 rounded-lg text-[11px] font-mono outline-none">
+                                    <select name="att_date" onchange="this.form.submit()" class="px-2.5 py-1 bg-slate-900 border border-slate-700 text-slate-200 rounded-lg text-[11px] outline-none">
                                         <option value="<?= htmlspecialchars($attendance_date) ?>">📅 تاریخ‌های دارای سرشماری...</option>
                                         <?php foreach ($attRecordedDates as $rd): ?>
                                             <option value="<?= htmlspecialchars($rd['attendance_date']) ?>" <?= $rd['attendance_date'] === $attendance_date ? 'selected' : '' ?>>
@@ -4493,7 +5146,7 @@ foreach ($managers as $mRow) {
                                             <?php endif; ?>
                                         </td>
                                         <td class="p-3 font-bold text-white"><?= htmlspecialchars($att['full_name']) ?></td>
-                                        <td class="p-3 font-mono">
+                                        <td class="p-3">
                                             <span class="text-indigo-400 font-bold block"><?= htmlspecialchars($att['student_id']) ?></span>
                                             <span class="text-cyan-300 text-[10px]"><?= htmlspecialchars($att['national_id']) ?></span>
                                         </td>
@@ -4556,7 +5209,7 @@ foreach ($managers as $mRow) {
                         <input type="hidden" name="admin_role" id="add_admin_role_input" value="supervisor">
                         <div>
                             <label class="block text-slate-300 font-semibold mb-1">کد ملی ده رقمی (نام کاربری) *</label>
-                            <input type="text" name="sup_national_id" id="add_sup_nid" maxlength="10" placeholder="کد ملی ۱۰ رقمی" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl font-mono focus:border-amber-500 outline-none" dir="ltr">
+                            <input type="text" name="sup_national_id" id="add_sup_nid" maxlength="10" placeholder="کد ملی ۱۰ رقمی" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl focus:border-amber-500 outline-none" dir="ltr">
                         </div>
                         <div>
                             <label id="add_sup_name_label" class="block text-slate-300 font-semibold mb-1">نام و نام خانوادگی سرپرست *</label>
@@ -4582,7 +5235,7 @@ foreach ($managers as $mRow) {
                         </div>
                         <div>
                             <label class="block text-slate-300 font-semibold mb-1">کلمه عبور اختصاصی *</label>
-                            <input type="password" name="sup_password" id="add_sup_password" value="" placeholder="حداقل ۴ کاراکتر" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl font-mono focus:border-amber-500 outline-none" dir="ltr">
+                            <input type="password" name="sup_password" id="add_sup_password" value="" placeholder="حداقل ۴ کاراکتر" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl focus:border-amber-500 outline-none" dir="ltr">
                         </div>
                         <div id="mgr-permissions-box" class="hidden sm:col-span-2 lg:col-span-5 bg-slate-900/90 border border-indigo-500/30 rounded-2xl p-4 space-y-3">
                             <input type="hidden" name="mgr_permissions_submitted" value="1">
@@ -4610,7 +5263,7 @@ foreach ($managers as $mRow) {
                                             <input type="checkbox" name="mgr_permissions[]" value="<?= htmlspecialchars($permItem['permission_key']) ?>" checked class="mgr-create-perm-cb mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-500 focus:ring-indigo-500">
                                             <div class="min-w-0">
                                                 <div class="text-[11px] font-bold text-slate-200 leading-snug"><?= htmlspecialchars($permItem['permission_label']) ?></div>
-                                                <div class="text-[10px] font-mono text-slate-500"><?= htmlspecialchars($permItem['permission_key']) ?></div>
+                                                <div class="text-[10px] text-slate-500"><?= htmlspecialchars($permItem['permission_key']) ?></div>
                                             </div>
                                         </label>
                                     <?php endforeach; ?>
@@ -4661,7 +5314,7 @@ foreach ($managers as $mRow) {
                                             </div>
                                             <div class="min-w-0">
                                                 <h4 class="font-bold text-white text-sm truncate"><?= htmlspecialchars($mgr['full_name']) ?></h4>
-                                                <span class="text-[10px] text-slate-400 font-mono">کدملی: <?= htmlspecialchars($mgrNid) ?></span>
+                                                <span class="text-[10px] text-slate-400">کدملی: <?= htmlspecialchars($mgrNid) ?></span>
                                             </div>
                                         </div>
                                         <?php if ($isRootMgr): ?>
@@ -4685,12 +5338,12 @@ foreach ($managers as $mRow) {
                                         <?php if ($creatorNid !== ''): ?>
                                             <div class="flex items-center justify-between text-slate-300">
                                                 <span class="text-slate-400">ایجادشده توسط:</span>
-                                                <span class="font-mono text-slate-300 text-[11px]"><?= htmlspecialchars($creatorNid) ?></span>
+                                                <span class="text-slate-300 text-[11px]"><?= htmlspecialchars($creatorNid) ?></span>
                                             </div>
                                         <?php endif; ?>
                                         <div class="flex items-center justify-between text-slate-300">
                                             <span class="text-slate-400">سطح دسترسی:</span>
-                                            <span class="text-emerald-300 font-bold font-mono text-[11px]"><?= count($visibleGrantedPerms) ?> قابلیت مجاز</span>
+                                            <span class="text-emerald-300 font-bold text-[11px]"><?= count($visibleGrantedPerms) ?> قابلیت مجاز</span>
                                         </div>
                                     </div>
 
@@ -4702,7 +5355,7 @@ foreach ($managers as $mRow) {
                                                 </span>
                                             <?php endforeach; ?>
                                             <?php if (count($visibleGrantedPerms) > 4): ?>
-                                                <span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-mono">+<?= count($visibleGrantedPerms) - 4 ?> مورد دیگر</span>
+                                                <span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">+<?= count($visibleGrantedPerms) - 4 ?> مورد دیگر</span>
                                             <?php endif; ?>
                                         </div>
                                     <?php endif; ?>
@@ -4764,7 +5417,7 @@ foreach ($managers as $mRow) {
                                         </div>
                                         <div>
                                             <h4 class="font-bold text-white text-sm"><?= htmlspecialchars($sup['full_name']) ?></h4>
-                                            <span class="text-[10px] text-slate-400 font-mono">کدملی: <?= htmlspecialchars($sup['national_id']) ?></span>
+                                            <span class="text-[10px] text-slate-400">کدملی: <?= htmlspecialchars($sup['national_id']) ?></span>
                                         </div>
                                     </div>
                                     <span class="px-2 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded text-[10px] font-bold">سرپرست رسمی ✓</span>
@@ -4815,65 +5468,116 @@ foreach ($managers as $mRow) {
                         <div>
                             <h3 class="text-sm font-bold text-white flex items-center gap-2">
                                 <span>🏆</span>
-                                <span>سامانه جشنواره‌ها، المپیادها و داوطلبان دانشجویی</span>
+                                <span>سامانه فراخوان‌های هوشمند، رویدادها، تقویم آموزشی و دستاوردها</span>
                             </h3>
-                            <p class="text-[11px] text-slate-400 mt-0.5">مشاهده دانشجویانی که در حوزه‌های مختلف علمی، ورزشی، فرهنگی و مذهبی داوطلب شده‌اند</p>
+                            <p class="text-[11px] text-slate-400 mt-0.5">مدیریت فراخوان‌های هدفمند دانشجویی، رویدادهای پیش‌رو، تقویم آموزشی و دستاوردهای لندینگ دانشگاه</p>
                         </div>
                         <div class="flex items-center gap-2">
                             <button type="button" onclick="openCreateCallModal()" class="flex items-center gap-1.5 px-3.5 py-1.5 bg-gradient-to-r from-yellow-500 to-amber-500 hover:from-yellow-400 hover:to-amber-400 text-slate-950 font-bold rounded-xl text-xs shadow-md transition-all cursor-pointer">
-                                <span>+ صدور فراخوان هدفمند جدید 📢</span>
+                                <span>+ ثبت فراخوان / رویداد / دستاورد 📢</span>
                             </button>
-                            <span class="px-2.5 py-1 bg-yellow-500/20 text-yellow-300 border border-yellow-500/30 rounded-full text-xs font-mono font-bold">
+                            <span class="px-2.5 py-1 bg-yellow-500/20 text-yellow-300 border border-yellow-500/30 rounded-full text-xs font-bold">
                                 <?= count($studentFestivals) ?> داوطلب
                             </span>
                         </div>
                     </div>
 
-                    <!-- بخش فراخوان‌های هدفمند دانشگاه صمد -->
+                    <!-- بخش فراخوان‌ها، رویدادها، تقویم آموزشی و دستاوردهای دانشگاه صمد -->
                     <div class="p-4 bg-slate-900/80 border border-slate-800 rounded-xl space-y-3">
-                        <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 border-b border-slate-800 pb-2">
-                            <div>
-                                <h4 class="text-xs font-bold text-white flex items-center gap-1.5">
-                                    <span>📢</span>
-                                    <span>فراخوان‌های دانشگاه (سبز: فعال | زرد: آینده | خاکستری: پایان‌یافته):</span>
-                                </h4>
-                                <span class="text-[10px] text-slate-400">فراخوان‌های آینده به صورت خودکار با رسیدن تاریخ شروع فعال می‌شوند و فراخوان‌های پایان‌یافته بایگانی می‌شوند.</span>
+                        <div class="flex flex-col gap-2.5 border-b border-slate-800 pb-3">
+                            <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+                                <div>
+                                    <h4 class="text-xs font-bold text-white flex items-center gap-1.5">
+                                        <span>📢</span>
+                                        <span>انتشارهای هوشمند دانشگاه (سبز: فعال | زرد: آینده | خاکستری: پایان‌یافته):</span>
+                                    </h4>
+                                    <span class="text-[10px] text-slate-400">فراخوان‌ها در تابلو اعلانات و پنل دانشجو، و رویدادها/تقویم/دستاوردها در بخش اختصاصی صفحه لندینگ نمایش داده می‌شوند. رویدادها و دستاوردها قابل پین کردن هستند.</span>
+                                </div>
+                                <!-- Status Filter Buttons -->
+                                <div class="flex items-center gap-1 text-[11px] flex-wrap">
+                                    <button type="button" onclick="filterCallsByStatus('all', this)" class="call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-indigo-600 text-white cursor-pointer transition-all">همه وضعیت‌ها</button>
+                                    <button type="button" onclick="filterCallsByStatus('active', this)" class="call-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-emerald-300 border border-emerald-500/40 hover:bg-slate-700 cursor-pointer transition-all">🟢 فعال</button>
+                                    <button type="button" onclick="filterCallsByStatus('upcoming', this)" class="call-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-amber-300 border border-amber-500/40 hover:bg-slate-700 cursor-pointer transition-all">🟡 آینده (به‌زودی)</button>
+                                    <button type="button" onclick="filterCallsByStatus('expired', this)" class="call-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 hover:bg-slate-700 cursor-pointer transition-all">⚪ پایان‌یافته</button>
+                                </div>
                             </div>
-                            <!-- Status Filter Buttons -->
-                            <div class="flex items-center gap-1 text-[11px]">
-                                <button type="button" onclick="filterCallsByStatus('all', this)" class="call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-indigo-600 text-white cursor-pointer transition-all">همه</button>
-                                <button type="button" onclick="filterCallsByStatus('active', this)" class="call-filter-btn px-2.5 py-1 rounded-lg bg-emerald-950/60 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-900/60 cursor-pointer transition-all">🟢 فعال</button>
-                                <button type="button" onclick="filterCallsByStatus('upcoming', this)" class="call-filter-btn px-2.5 py-1 rounded-lg bg-amber-950/60 text-amber-300 border border-amber-500/40 hover:bg-amber-900/60 cursor-pointer transition-all">🟡 آینده (به‌زودی)</button>
-                                <button type="button" onclick="filterCallsByStatus('expired', this)" class="call-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 hover:bg-slate-700 cursor-pointer transition-all">⚪ پایان‌یافته</button>
+
+                            <!-- Type Filter Tabs -->
+                            <div class="flex items-center gap-1.5 flex-wrap text-[11px]">
+                                <span class="text-slate-400 text-[10px] ml-1">نوع انتشار:</span>
+                                <button type="button" onclick="filterCallsByType('all', this)" class="call-type-filter-btn px-2.5 py-1 rounded-lg font-bold bg-indigo-600 text-white cursor-pointer transition-all">همه انواع</button>
+                                <button type="button" onclick="filterCallsByType('call', this)" class="call-type-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-indigo-300 border border-indigo-500/40 hover:bg-slate-700 cursor-pointer transition-all">📢 فراخوان</button>
+                                <button type="button" onclick="filterCallsByType('event', this)" class="call-type-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-cyan-300 border border-cyan-500/40 hover:bg-slate-700 cursor-pointer transition-all">🗓️ رویداد پیش‌رو</button>
+                                <button type="button" onclick="filterCallsByType('calendar', this)" class="call-type-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-amber-300 border border-amber-500/40 hover:bg-slate-700 cursor-pointer transition-all">📅 تقویم آموزشی</button>
+                                <button type="button" onclick="filterCallsByType('achievement', this)" class="call-type-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-yellow-300 border border-yellow-500/30 hover:bg-slate-700 cursor-pointer transition-all">🏆 دستاورد</button>
                             </div>
                         </div>
 
                         <?php if (empty($festivalCalls)): ?>
-                            <p class="text-[11px] text-slate-400">هنوز فراخوانی صادر نشده است. با کلیک بر دکمه «صدور فراخوان هدفمند جدید»، می‌توانید تیم‌های ورزشی یا جشنواره‌های تخصصی را فراخوان دهید.</p>
+                            <p class="text-[11px] text-slate-400">هنوز موردی ثبت نشده است. با کلیک بر دکمه «ثبت فراخوان / رویداد / دستاورد»، می‌توانید فراخوان دانشجویی، رویداد پیش‌رو، تاریخ تقویم آموزشی یا دستاورد جدید ثبت کنید.</p>
                         <?php else: ?>
                             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-1" id="festivalCallsGrid">
-                                <?php 
+                                <?php
                                 $pDigits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
                                 $eDigits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
-                                $todayNorm = '1405/07/25'; // Jalali today
+                                list($curJyCall, $curJmCall, $curJdCall) = gregorian_to_jalali(intval(date('Y')), intval(date('n')), intval(date('j')));
+                                $todayNorm = sprintf('%04d/%02d/%02d', $curJyCall, $curJmCall, $curJdCall);
 
-                                foreach ($festivalCalls as $fc): 
+                                $mgrEntryTypeMeta = [
+                                    'call'        => ['label' => '📢 فراخوان', 'cls' => 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'],
+                                    'event'       => ['label' => '🗓️ رویداد پیش‌رو', 'cls' => 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'],
+                                    'calendar'    => ['label' => '📅 تقویم آموزشی', 'cls' => 'bg-amber-500/20 text-amber-300 border-amber-500/40'],
+                                    'achievement' => ['label' => '🏆 دستاورد', 'cls' => 'bg-yellow-500/20 text-yellow-300 border-yellow-500/30'],
+                                ];
+                                $mgrCatLabels = [
+                                    'sports'     => 'ورزشی',
+                                    'technical'  => 'فنی و اختراعات',
+                                    'robotics'   => 'رباتیک و هوش مصنوعی',
+                                    'cultural'   => 'فرهنگی و هنری',
+                                    'religious'  => 'قرآنی و معارف',
+                                    'skillBased' => 'ملی مهارت',
+                                    'general'    => 'عمومی',
+                                    'all'        => 'عمومی',
+                                ];
+
+                                foreach ($festivalCalls as $fc):
+                                    $entryType = trim((string)($fc['entry_type'] ?? 'call'));
+                                    if (!isset($mgrEntryTypeMeta[$entryType])) {
+                                        $entryType = 'call';
+                                    }
+                                    $entryMeta = $mgrEntryTypeMeta[$entryType];
+                                    $isPinned = !empty($fc['is_pinned']);
+                                    $canPin = in_array($entryType, ['event', 'achievement'], true);
+                                    $rawCat = trim((string)($fc['category'] ?? $fc['target_category'] ?? 'general'));
+                                    if ($rawCat === '') $rawCat = 'general';
+                                    $catLabelFa = $mgrCatLabels[$rawCat] ?? $rawCat;
+                                    $evLocation = trim((string)($fc['event_location'] ?? ''));
+
                                     $sNorm = str_replace($pDigits, $eDigits, $fc['start_date'] ?? '');
                                     $dNorm = str_replace($pDigits, $eDigits, $fc['deadline_date'] ?? '');
                                     preg_match('/\d{4}\/\d{2}\/\d{2}/', $sNorm, $sm);
                                     preg_match('/\d{4}\/\d{2}\/\d{2}/', $dNorm, $dm);
                                     $sDate = $sm[0] ?? substr($sNorm, 0, 10);
                                     $dDate = $dm[0] ?? substr($dNorm, 0, 10);
+                                    $singleDateVal = ($sDate !== '') ? $sDate : $dDate;
 
                                     $callStatus = 'active';
-                                    if ($sDate && $todayNorm < $sDate) {
-                                        $callStatus = 'upcoming';
-                                    } elseif ($dDate && $todayNorm > $dDate) {
-                                        $callStatus = 'expired';
+                                    if ($entryType === 'calendar') {
+                                        if ($singleDateVal !== '' && $singleDateVal > $todayNorm) {
+                                            $callStatus = 'upcoming';
+                                        } elseif ($singleDateVal !== '' && $singleDateVal < $todayNorm) {
+                                            $callStatus = 'expired';
+                                        }
+                                    } elseif ($entryType === 'achievement') {
+                                        $callStatus = 'active';
+                                    } else {
+                                        if ($sDate && $todayNorm < $sDate) {
+                                            $callStatus = 'upcoming';
+                                        } elseif ($dDate && $todayNorm > $dDate) {
+                                            $callStatus = 'expired';
+                                        }
                                     }
 
-                                    // Dynamic border class based on user requirements:
-                                    // Active: green border | Upcoming: yellow border | Expired: gray, not deleted
                                     if ($callStatus === 'active') {
                                         $cardBorder = 'border-2 border-emerald-500 bg-slate-950/80 shadow-md shadow-emerald-500/10';
                                     } elseif ($callStatus === 'upcoming') {
@@ -4881,58 +5585,123 @@ foreach ($managers as $mRow) {
                                     } else {
                                         $cardBorder = 'border-2 border-slate-600 bg-slate-950/40 text-slate-400 opacity-75';
                                     }
+
+                                    $editCatVal = ($rawCat === 'all' || !isset($mgrCatLabels[$rawCat])) ? 'general' : $rawCat;
+                                    $editPayload = [
+                                        'id' => (int)$fc['id'],
+                                        'entry_type' => $entryType,
+                                        'title' => (string)($fc['title'] ?? ''),
+                                        'category' => $editCatVal,
+                                        'target_sports_team' => (string)($fc['target_sports_team'] ?? ''),
+                                        'event_location' => $evLocation,
+                                        'start_date' => $sDate !== '' ? $sDate : ($dDate !== '' ? $dDate : $todayNorm),
+                                        'deadline_date' => $dDate !== '' ? $dDate : ($sDate !== '' ? $sDate : $todayNorm),
+                                        'is_pinned' => $isPinned ? 1 : 0,
+                                        'target_skill' => (string)($fc['target_skill'] ?? ''),
+                                        'description' => (string)($fc['description'] ?? $fc['content'] ?? ''),
+                                    ];
                                 ?>
-                                    <div class="p-3.5 rounded-xl space-y-2.5 relative transition-all festival-call-item <?= $cardBorder ?>" data-status="<?= $callStatus ?>">
+                                    <div class="p-3.5 rounded-xl space-y-2.5 relative transition-all festival-call-item <?= $cardBorder ?>" data-status="<?= $callStatus ?>" data-entry-type="<?= htmlspecialchars($entryType, ENT_QUOTES, 'UTF-8') ?>">
                                         <div class="flex items-start justify-between gap-2 border-b border-slate-800 pb-2">
-                                            <div>
-                                                <!-- Status Badge -->
-                                                <?php if ($callStatus === 'active'): ?>
-                                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 mb-1">
-                                                        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                                                        🟢 فعال و در حال ثبت‌نام
+                                            <div class="space-y-1 min-w-0">
+                                                <div class="flex items-center gap-1 flex-wrap">
+                                                    <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border <?= $entryMeta['cls'] ?>">
+                                                        <?= $entryMeta['label'] ?>
                                                     </span>
-                                                <?php elseif ($callStatus === 'upcoming'): ?>
-                                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 mb-1">
-                                                        <span>⏰</span>
-                                                        🟡 شروع در آینده (به‌زودی)
-                                                    </span>
-                                                <?php else: ?>
-                                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700 mb-1">
-                                                        <span>⚪</span>
-                                                        مهلت پایان‌یافته (غیرقابل دسترس)
-                                                    </span>
-                                                <?php endif; ?>
+                                                    <?php if ($isPinned): ?>
+                                                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                                            📌 پین‌شده در لندینگ
+                                                        </span>
+                                                    <?php endif; ?>
+                                                    <?php if ($entryType === 'calendar'): ?>
+                                                        <?php if ($callStatus === 'active'): ?>
+                                                            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                                                                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                                                                امروز (نمایش در لندینگ)
+                                                            </span>
+                                                        <?php elseif ($callStatus === 'upcoming'): ?>
+                                                            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                                                ⏰ آینده (در انتظار موعد در پنل مدیر)
+                                                            </span>
+                                                        <?php else: ?>
+                                                            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700">
+                                                                ⚪ گذشته (فقط ذخیره در دیتابیس)
+                                                            </span>
+                                                        <?php endif; ?>
+                                                    <?php elseif ($callStatus === 'active'): ?>
+                                                        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                                                            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                                                            <?= $entryType === 'achievement' ? 'ثبت‌شده' : 'فعال' ?>
+                                                        </span>
+                                                    <?php elseif ($callStatus === 'upcoming'): ?>
+                                                        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                                            ⏰ آینده
+                                                        </span>
+                                                    <?php else: ?>
+                                                        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700">
+                                                            ⚪ پایان‌یافته
+                                                        </span>
+                                                    <?php endif; ?>
+                                                </div>
 
                                                 <h5 class="text-xs font-bold text-white leading-snug"><?= htmlspecialchars($fc['title']) ?></h5>
                                             </div>
-                                            <form method="POST" onsubmit="return confirm('آیا از حذف این فراخوان از لیست اطمینان دارید؟');" class="inline">
-                                                <input type="hidden" name="action_delete_festival_call" value="1">
-                                                <input type="hidden" name="call_id" value="<?= $fc['id'] ?>">
-                                                <button type="submit" class="text-slate-500 hover:text-rose-400 text-xs cursor-pointer p-0.5" title="حذف فراخوان">✕</button>
-                                            </form>
+                                            <div class="flex items-center gap-1 shrink-0">
+                                                <?php if ($canPin): ?>
+                                                    <form method="POST" class="inline">
+                                                        <input type="hidden" name="action_toggle_pin_festival_call" value="1">
+                                                        <input type="hidden" name="call_id" value="<?= (int)$fc['id'] ?>">
+                                                        <button type="submit" class="px-2 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer whitespace-nowrap <?= $isPinned ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 hover:bg-slate-800' : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-amber-600 hover:text-white' ?>" title="<?= $isPinned ? 'برداشتن پین از لندینگ' : 'پین کردن در اولویت اول لندینگ' ?>">
+                                                            <?= $isPinned ? '📌 پین‌شده' : 'پین در لندینگ' ?>
+                                                        </button>
+                                                    </form>
+                                                <?php endif; ?>
+                                                <button type="button" data-edit="<?= htmlspecialchars(json_encode($editPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>" onclick="openEditCallModal(this)" class="px-2 py-1 rounded-lg text-[10px] font-bold border bg-indigo-500/20 text-indigo-300 border-indigo-500/40 hover:bg-indigo-600 hover:text-white transition-all cursor-pointer whitespace-nowrap" title="ویرایش و مدیریت گزینه‌ها">
+                                                    ✏️ ویرایش
+                                                </button>
+                                                <form method="POST" onsubmit="return confirm('آیا از حذف این مورد از لیست اطمینان دارید؟');" class="inline">
+                                                    <input type="hidden" name="action_delete_festival_call" value="1">
+                                                    <input type="hidden" name="call_id" value="<?= (int)$fc['id'] ?>">
+                                                    <button type="submit" class="text-slate-500 hover:text-rose-400 text-xs cursor-pointer p-1" title="حذف مورد">✕</button>
+                                                </form>
+                                            </div>
                                         </div>
 
                                         <p class="text-[11px] leading-relaxed <?= $callStatus === 'expired' ? 'text-slate-400' : 'text-slate-300' ?> line-clamp-2">
                                             <?= htmlspecialchars($fc['description'] ?? $fc['content'] ?? '') ?>
                                         </p>
 
+                                        <?php if ($evLocation !== ''): ?>
+                                            <div class="text-[10px] text-cyan-300 font-semibold flex items-center gap-1">
+                                                <span>📍</span>
+                                                <span><?= htmlspecialchars($evLocation) ?></span>
+                                            </div>
+                                        <?php endif; ?>
+
                                         <div class="flex items-center justify-between pt-1 border-t border-slate-800 text-[10px] flex-wrap gap-1">
                                             <div class="flex items-center gap-1 flex-wrap">
+                                                <span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 font-bold"># <?= htmlspecialchars($catLabelFa) ?></span>
                                                 <?php if (!empty($fc['target_sports_team'])): ?>
                                                     <span class="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/30 font-bold">⚽ تیم <?= htmlspecialchars($fc['target_sports_team']) ?></span>
                                                 <?php endif; ?>
                                                 <?php if (!empty($fc['target_skill'])): ?>
-                                                    <span class="px-1.5 py-0.5 rounded bg-purple-950 text-purple-300 border border-purple-500/30 font-bold">🎯 <?= htmlspecialchars($fc['target_skill']) ?></span>
+                                                    <span class="px-1.5 py-0.5 rounded bg-purple-950 text-purple-300 border border-purple-500/30 font-bold"><?= $entryType === 'achievement' ? '🏅' : '🎯' ?> <?= htmlspecialchars($fc['target_skill']) ?></span>
                                                 <?php endif; ?>
                                             </div>
 
-                                            <div class="font-mono text-[10px] text-right">
-                                                <?php if (!empty($fc['start_date'])): ?>
-                                                    <span class="text-slate-400">شروع: <?= htmlspecialchars($fc['start_date']) ?> | </span>
+                                            <div class="text-[10px] text-right">
+                                                <?php if ($entryType === 'calendar' || $entryType === 'achievement'): ?>
+                                                    <span class="<?= $callStatus === 'expired' ? 'text-slate-500' : 'text-amber-400' ?>">
+                                                        <?= $entryType === 'achievement' ? 'تاریخ ثبت دستاورد:' : 'تاریخ تقویم:' ?> <?= htmlspecialchars($singleDateVal !== '' ? $singleDateVal : ($fc['deadline_date'] ?? '')) ?>
+                                                    </span>
+                                                <?php else: ?>
+                                                    <?php if (!empty($fc['start_date'])): ?>
+                                                        <span class="text-slate-400">شروع: <?= htmlspecialchars($fc['start_date']) ?> | </span>
+                                                    <?php endif; ?>
+                                                    <span class="<?= $callStatus === 'expired' ? 'text-slate-500 line-through' : 'text-amber-400' ?>">
+                                                        مهلت: <?= htmlspecialchars($fc['deadline_date']) ?>
+                                                    </span>
                                                 <?php endif; ?>
-                                                <span class="<?= $callStatus === 'expired' ? 'text-slate-500 line-through' : 'text-amber-400' ?>">
-                                                    مهلت: <?= htmlspecialchars($fc['deadline_date']) ?>
-                                                </span>
                                             </div>
                                         </div>
                                     </div>
@@ -4969,7 +5738,7 @@ foreach ($managers as $mRow) {
                                             </div>
                                             <div>
                                                 <h4 class="text-sm font-bold text-white"><?= htmlspecialchars($fest['full_name']) ?></h4>
-                                                <span class="text-[10px] text-slate-400 font-mono">کدملی: <?= htmlspecialchars($fest['national_id']) ?> | ش.د: <?= htmlspecialchars($fest['student_id']) ?></span>
+                                                <span class="text-[10px] text-slate-400">کدملی: <?= htmlspecialchars($fest['national_id']) ?> | ش.د: <?= htmlspecialchars($fest['student_id']) ?></span>
                                             </div>
                                         </div>
                                     </div>
@@ -4987,7 +5756,7 @@ foreach ($managers as $mRow) {
                                 </div>
 
                                 <div class="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs">
-                                    <span class="text-slate-400 font-mono text-[11px]">
+                                    <span class="text-slate-400 text-[11px]">
                                         📞 <?= htmlspecialchars($fest['mobile']) ?>
                                     </span>
                                     <button type="button" onclick='openStudentCardModal(<?= json_encode($fest, JSON_UNESCAPED_UNICODE) ?>)' class="px-2.5 py-1 bg-yellow-600/30 hover:bg-yellow-600 text-yellow-200 hover:text-white rounded-lg text-[10px] font-bold border border-yellow-500/30 transition-all cursor-pointer">
@@ -5010,7 +5779,7 @@ foreach ($managers as $mRow) {
                             <h3 class="text-sm font-bold text-white flex items-center gap-2">
                                 <span>✨</span>
                                 <span>بانک مهارت‌های دانشجویی و استعدادیابی (جستجوی زنده و لحظه‌ای)</span>
-                                <span class="px-2 py-0.5 bg-purple-500/20 text-purple-300 border border-purple-500/30 rounded-full text-xs font-bold font-mono">
+                                <span class="px-2 py-0.5 bg-purple-500/20 text-purple-300 border border-purple-500/30 rounded-full text-xs font-bold">
                                     <?= count($studentSkillsList) ?> دانشجو
                                 </span>
                             </h3>
@@ -5053,7 +5822,7 @@ foreach ($managers as $mRow) {
                                             </div>
                                             <div>
                                                 <h4 class="text-sm font-bold text-white"><?= htmlspecialchars($stdSkill['full_name']) ?></h4>
-                                                <span class="text-[10px] text-slate-400 font-mono">کدملی: <?= htmlspecialchars($stdSkill['national_id']) ?> | ش.د: <?= htmlspecialchars($stdSkill['student_id']) ?></span>
+                                                <span class="text-[10px] text-slate-400">کدملی: <?= htmlspecialchars($stdSkill['national_id']) ?> | ش.د: <?= htmlspecialchars($stdSkill['student_id']) ?></span>
                                             </div>
                                         </div>
                                     </div>
@@ -5077,7 +5846,7 @@ foreach ($managers as $mRow) {
                                 </div>
 
                                 <div class="pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs">
-                                    <span class="text-slate-400 font-mono text-[11px]">
+                                    <span class="text-slate-400 text-[11px]">
                                         📞 <?= htmlspecialchars($stdSkill['mobile'] ?? '09120000000') ?>
                                     </span>
                                     <button type="button" onclick='openStudentCardModal(<?= json_encode($stdSkill, JSON_UNESCAPED_UNICODE) ?>)' class="px-2.5 py-1 bg-purple-600/30 hover:bg-purple-600 text-purple-200 hover:text-white rounded-lg text-[10px] font-bold border border-purple-500/30 transition-all cursor-pointer">
@@ -5116,7 +5885,7 @@ foreach ($managers as $mRow) {
                             </p>
                         </div>
                         <div class="flex items-center gap-2 flex-wrap">
-                            <form method="POST" class="inline">
+                            <form method="POST" action="?tab=welfare" class="inline">
                                 <input type="hidden" name="action_generate_gym_slots" value="1">
                                 <input type="hidden" name="service_id" value="<?= $welfareGym['id'] ?? 1 ?>">
                                 <button type="submit" class="px-3.5 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white rounded-xl text-xs font-bold shadow-md transition-all flex items-center gap-1.5 cursor-pointer">
@@ -5142,7 +5911,7 @@ foreach ($managers as $mRow) {
                         <div class="p-4 bg-slate-900/90 rounded-2xl border border-slate-800 space-y-1.5 shadow-inner">
                             <span class="text-slate-400 block text-[11px]">نرخ مصوب هر ۱ ساعت:</span>
                             <div class="flex items-baseline gap-1.5">
-                                <strong class="text-amber-300 text-base font-mono"><?= number_format($welfareGym['hourly_rate_rials'] ?? 50000) ?></strong>
+                                <strong class="text-amber-300 text-base"><?= number_format($welfareGym['hourly_rate_rials'] ?? 50000) ?></strong>
                                 <span class="text-slate-400 text-[10px]">ریال / ساعت</span>
                             </div>
                             <span class="text-slate-400 text-[10px] block">سانس ۲ ساعته: <?= number_format(($welfareGym['hourly_rate_rials'] ?? 50000) * 2) ?> ریال</span>
@@ -5150,13 +5919,13 @@ foreach ($managers as $mRow) {
 
                         <div class="p-4 bg-slate-900/90 rounded-2xl border border-slate-800 space-y-1.5 shadow-inner">
                             <span class="text-slate-400 block text-[11px]">ظرفیت استاندارد هر سانس:</span>
-                            <strong class="text-cyan-300 text-base font-mono"><?= htmlspecialchars($welfareGym['capacity_per_slot'] ?? 20) ?> نفر</strong>
+                            <strong class="text-cyan-300 text-base"><?= htmlspecialchars($welfareGym['capacity_per_slot'] ?? 20) ?> نفر</strong>
                             <span class="text-slate-400 text-[10px] block">حداکثر سقف مجاز همزمانی</span>
                         </div>
 
                         <div class="p-4 bg-slate-900/90 rounded-2xl border border-slate-800 space-y-1.5 shadow-inner">
                             <span class="text-slate-400 block text-[11px]">کل نوبت‌های ثبت‌شده:</span>
-                            <strong class="text-indigo-300 text-base font-mono"><?= count($gymBookings) ?> رزرو</strong>
+                            <strong class="text-indigo-300 text-base"><?= count($gymBookings) ?> رزرو</strong>
                             <span class="text-slate-400 text-[10px] block">تراکنش‌های امن با توکن یکتا</span>
                         </div>
                     </div>
@@ -5169,7 +5938,7 @@ foreach ($managers as $mRow) {
                         <span>تنظیمات عمومی، ظرفیت و نرخ ساعتی سالن بدنسازی</span>
                     </h4>
 
-                    <form method="POST" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+                    <form method="POST" action="?tab=welfare" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
                         <input type="hidden" name="action_update_welfare_gym" value="1">
                         <input type="hidden" name="service_id" value="<?= $welfareGym['id'] ?? 1 ?>">
 
@@ -5185,12 +5954,12 @@ foreach ($managers as $mRow) {
 
                         <div>
                             <label class="block text-slate-300 font-semibold mb-1">هزینه هر ۱ ساعت رزرو (ریال) *</label>
-                            <input type="number" name="hourly_rate_rials" value="<?= intval($welfareGym['hourly_rate_rials'] ?? 50000) ?>" min="0" step="5000" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-amber-300 font-mono font-bold rounded-xl focus:border-emerald-500 outline-none">
+                            <input type="number" name="hourly_rate_rials" value="<?= intval($welfareGym['hourly_rate_rials'] ?? 50000) ?>" min="0" step="5000" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-amber-300 font-bold rounded-xl focus:border-emerald-500 outline-none">
                         </div>
 
                         <div>
                             <label class="block text-slate-300 font-semibold mb-1">ظرفیت هر سانس (نفر) *</label>
-                            <input type="number" name="capacity_per_slot" value="<?= intval($welfareGym['capacity_per_slot'] ?? 20) ?>" min="5" max="60" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-cyan-300 font-mono font-bold rounded-xl focus:border-emerald-500 outline-none">
+                            <input type="number" name="capacity_per_slot" value="<?= intval($welfareGym['capacity_per_slot'] ?? 20) ?>" min="5" max="60" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-cyan-300 font-bold rounded-xl focus:border-emerald-500 outline-none">
                         </div>
 
                         <div class="sm:col-span-2 lg:col-span-3">
@@ -5289,7 +6058,7 @@ foreach ($managers as $mRow) {
                                     <span>🗓️</span>
                                     <span>انتخاب روز تقویم خورشیدی:</span>
                                 </span>
-                                <span class="text-[11px] text-slate-400 font-mono" id="gymCurrentSelectedDateLabel">
+                                <span class="text-[11px] text-slate-400" id="gymCurrentSelectedDateLabel">
                                     نمایش سانس‌های: <strong class="text-emerald-400"><?= htmlspecialchars($firstDate) ?></strong>
                                 </span>
                             </div>
@@ -5298,8 +6067,8 @@ foreach ($managers as $mRow) {
                                 <!-- دکمه نمایش تمام روزها -->
                                 <button type="button" onclick="selectGymDateTab('all', this)" class="gym-date-tab px-3.5 py-2 rounded-xl border border-slate-800 text-xs font-bold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer shrink-0 flex items-center gap-1.5 bg-slate-900">
                                     <span>🌐</span>
-                                    <span>تمام ۷ روز</span>
-                                    <span class="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-slate-800 text-slate-400"><?= count($gymSlots) ?></span>
+                                    <span>تمام <?= count($slotsByDate) ?> روز</span>
+                                    <span class="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-800 text-slate-400"><?= count($gymSlots) ?></span>
                                 </button>
 
                                 <?php foreach ($slotsByDate as $dKey => $dayData): ?>
@@ -5310,15 +6079,15 @@ foreach ($managers as $mRow) {
                                             data-date="<?= htmlspecialchars($dKey) ?>">
                                         <div class="flex items-center gap-1.5">
                                             <span><?= htmlspecialchars($dayData['day_name_fa']) ?></span>
-                                            <span class="font-mono text-[10px] text-slate-400"><?= htmlspecialchars($dKey) ?></span>
+                                            <span class="text-[10px] text-slate-400"><?= htmlspecialchars($dKey) ?></span>
                                         </div>
                                         <div class="flex items-center gap-1 text-[10px]">
-                                            <span class="text-emerald-400 font-mono"><?= $dayData['open_slots'] ?> سانس آزاد</span>
+                                            <span class="text-emerald-400"><?= $dayData['open_slots'] ?> سانس آزاد</span>
                                             <?php if ($dayData['team_slots'] > 0): ?>
-                                                <span class="text-amber-400 font-mono">• <?= $dayData['team_slots'] ?> تیم</span>
+                                                <span class="text-amber-400">• <?= $dayData['team_slots'] ?> تیم</span>
                                             <?php endif; ?>
                                             <?php if ($dayData['total_bookings'] > 0): ?>
-                                                <span class="text-indigo-300 font-mono">• <?= $dayData['total_bookings'] ?> رزرو</span>
+                                                <span class="text-indigo-300">• <?= $dayData['total_bookings'] ?> رزرو</span>
                                             <?php endif; ?>
                                         </div>
                                     </button>
@@ -5333,11 +6102,11 @@ foreach ($managers as $mRow) {
                                     <div class="flex items-center justify-between border-r-4 border-emerald-500 pr-3 py-1">
                                         <div class="flex items-center gap-2">
                                             <h5 class="text-xs font-bold text-white"><?= htmlspecialchars($dayData['day_name_fa']) ?></h5>
-                                            <span class="font-mono text-cyan-300 text-xs">(<?= htmlspecialchars($dKey) ?>)</span>
+                                            <span class="text-cyan-300 text-xs">(<?= htmlspecialchars($dKey) ?>)</span>
                                         </div>
                                         <div class="text-[11px] text-slate-400">
                                             <span>مجموع نوبت‌های دانشجو:</span>
-                                            <strong class="text-emerald-400 font-mono font-bold mr-1"><?= $dayData['total_bookings'] ?> رزرو</strong>
+                                            <strong class="text-emerald-400 font-bold mr-1"><?= $dayData['total_bookings'] ?> رزرو</strong>
                                         </div>
                                     </div>
 
@@ -5345,8 +6114,9 @@ foreach ($managers as $mRow) {
                                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
                                         <?php foreach ($dayData['slots'] as $slot): ?>
                                             <?php
-                                                $isLunchTime = (substr($slot['start_time'], 0, 5) === '12:00');
+                                                $isLunchSlot = (substr($slot['start_time'], 0, 5) === '12:00');
                                                 $isBlocked = !empty($slot['is_blocked']);
+                                                $isLunchBlocked = $isLunchSlot && $isBlocked;
                                                 $isTeam = !empty($slot['is_team_reserved']);
                                                 $isFull = $slot['booked_count'] >= $slot['total_capacity'];
                                                 $freeCap = max(0, $slot['total_capacity'] - $slot['booked_count']);
@@ -5354,7 +6124,7 @@ foreach ($managers as $mRow) {
 
                                                 // رنگ و کلس پس‌زمینه کارت
                                                 $cardBorder = "border-slate-800 hover:border-slate-700 bg-slate-900/90";
-                                                if ($isLunchTime) {
+                                                if ($isLunchBlocked) {
                                                     $cardBorder = "border-amber-900/30 bg-slate-950/60 opacity-80";
                                                 } elseif ($isBlocked) {
                                                     $cardBorder = "border-rose-900/40 bg-rose-950/10";
@@ -5370,7 +6140,7 @@ foreach ($managers as $mRow) {
                                                 <!-- سربرگ کارت: ساعت و وضعیت -->
                                                 <div>
                                                     <div class="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
-                                                        <div class="flex items-center gap-1.5 font-mono font-bold text-sm text-white">
+                                                        <div class="flex items-center gap-1.5 font-bold text-sm text-white">
                                                             <span class="text-slate-400">🕒</span>
                                                             <span><?= substr($slot['start_time'], 0, 5) ?></span>
                                                             <span class="text-slate-500 font-normal">تا</span>
@@ -5378,7 +6148,7 @@ foreach ($managers as $mRow) {
                                                         </div>
 
                                                         <!-- برچسب وضعیت -->
-                                                        <?php if ($isLunchTime): ?>
+                                                        <?php if ($isLunchBlocked): ?>
                                                             <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
                                                                 🍽️ ناهار و استراحت
                                                             </span>
@@ -5403,7 +6173,7 @@ foreach ($managers as $mRow) {
 
                                                     <!-- محتوای کارت و ظرفیت -->
                                                     <div class="mt-2.5 space-y-2">
-                                                        <?php if ($isLunchTime): ?>
+                                                        <?php if ($isLunchBlocked): ?>
                                                             <p class="text-[11px] text-amber-300/80 leading-relaxed">
                                                                 بازه نماز، ناهار و تهویه هوای سالن (پردیس تعطیل است).
                                                             </p>
@@ -5424,7 +6194,7 @@ foreach ($managers as $mRow) {
                                                             <div class="space-y-1">
                                                                 <div class="flex justify-between items-center text-[11px]">
                                                                     <span class="text-slate-400">ظرفیت صندلی/کمد:</span>
-                                                                    <div class="font-mono">
+                                                                    <div>
                                                                         <strong class="<?= $freeCap > 0 ? 'text-white' : 'text-rose-400' ?>"><?= $slot['booked_count'] ?></strong>
                                                                         <span class="text-slate-500">/ <?= $slot['total_capacity'] ?> نفر</span>
                                                                     </div>
@@ -5433,8 +6203,8 @@ foreach ($managers as $mRow) {
                                                                     <div class="h-full rounded-full transition-all <?= $percent >= 100 ? 'bg-rose-500' : ($percent >= 70 ? 'bg-amber-500' : 'bg-emerald-500') ?>" style="width: <?= $percent ?>%"></div>
                                                                 </div>
                                                                 <div class="flex justify-between items-center text-[10px] text-slate-400 pt-0.5">
-                                                                    <span class="text-emerald-400 font-semibold font-mono"><?= $freeCap ?> جای خالی</span>
-                                                                    <span class="text-slate-400 font-mono"><?= number_format(($welfareGym['hourly_rate_rials'] ?? 50000) * 2) ?> ریال</span>
+                                                                    <span class="text-emerald-400 font-semibold"><?= $freeCap ?> جای خالی</span>
+                                                                    <span class="text-slate-400"><?= number_format(($welfareGym['hourly_rate_rials'] ?? 50000) * (int)($slot['duration_hours'] ?? 2)) ?> ریال</span>
                                                                 </div>
                                                             </div>
                                                         <?php endif; ?>
@@ -5472,6 +6242,15 @@ foreach ($managers as $mRow) {
                                                                         title="رزرو برای تیم ورزشی دانشگاه">
                                                                     🏆 رزرو تیم
                                                                 </button>
+                                                            <?php elseif (intval($slot['booked_count'] ?? 0) === 0): ?>
+                                                                <!-- آزادسازی سانس از انحصار تیم ورزشی -->
+                                                                <form method="POST" action="?tab=welfare" class="flex-1" onsubmit="return confirm('آیا انحصار تیم ورزشی برای این سانس لغو و سانس برای عموم آزاد شود؟');">
+                                                                    <input type="hidden" name="action_release_team_slot" value="1">
+                                                                    <input type="hidden" name="slot_id" value="<?= $slot['id'] ?>">
+                                                                    <button type="submit" class="w-full py-1 px-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-600 text-cyan-300 hover:text-white font-bold text-[10px] transition-all cursor-pointer text-center" title="بازگرداندن سانس به حالت عمومی">
+                                                                        ↩️ آزادسازی تیم
+                                                                    </button>
+                                                                </form>
                                                             <?php endif; ?>
                                                         </div>
                                                     <?php endif; ?>
@@ -5510,8 +6289,9 @@ foreach ($managers as $mRow) {
                                 <tbody class="divide-y divide-slate-800">
                                     <?php foreach ($gymSlots as $slot): ?>
                                         <?php
-                                            $isLunchTime = (substr($slot['start_time'], 0, 5) === '12:00');
+                                            $isLunchSlot = (substr($slot['start_time'], 0, 5) === '12:00');
                                             $isBlocked = !empty($slot['is_blocked']);
+                                            $isLunchBlocked = $isLunchSlot && $isBlocked;
                                             $isTeam = !empty($slot['is_team_reserved']);
                                             $isFull = $slot['booked_count'] >= $slot['total_capacity'];
                                             $freeCap = max(0, $slot['total_capacity'] - $slot['booked_count']);
@@ -5519,15 +6299,15 @@ foreach ($managers as $mRow) {
                                         <tr class="hover:bg-slate-800/40 gym-slot-row" data-date="<?= htmlspecialchars($slot['slot_date_jalali']) ?>">
                                             <td class="p-3 font-bold text-white">
                                                 <span><?= htmlspecialchars($slot['day_name_fa']) ?></span>
-                                                <span class="font-mono text-cyan-300 block text-[11px]"><?= htmlspecialchars($slot['slot_date_jalali']) ?></span>
+                                                <span class="text-cyan-300 block text-[11px]"><?= htmlspecialchars($slot['slot_date_jalali']) ?></span>
                                             </td>
 
-                                            <td class="p-3 font-mono font-bold text-sm text-slate-200">
+                                            <td class="p-3 font-bold text-sm text-slate-200">
                                                 <?= substr($slot['start_time'], 0, 5) ?> الی <?= substr($slot['end_time'], 0, 5) ?>
                                             </td>
 
                                             <td class="p-3">
-                                                <?php if ($isLunchTime): ?>
+                                                <?php if ($isLunchBlocked): ?>
                                                     <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300">ناهار و استراحت</span>
                                                 <?php elseif ($isBlocked): ?>
                                                     <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300">مسدود ⛔</span>
@@ -5540,7 +6320,7 @@ foreach ($managers as $mRow) {
                                                 <?php endif; ?>
                                             </td>
 
-                                            <td class="p-3 font-mono">
+                                            <td class="p-3">
                                                 <span class="text-white font-bold"><?= $slot['booked_count'] ?></span>
                                                 <span class="text-slate-400">/ <?= $slot['total_capacity'] ?> نفر</span>
                                                 <span class="text-emerald-400 text-[10px] block font-bold">(<?= $freeCap ?> جای خالی)</span>
@@ -5578,6 +6358,14 @@ foreach ($managers as $mRow) {
                                                         <button type="button" onclick="openTeamLockModal(<?= intval($slot['id']) ?>, '<?= htmlspecialchars($slot['day_name_fa'] ?? '', ENT_QUOTES) ?>', '<?= htmlspecialchars($slot['slot_date_jalali'] ?? '', ENT_QUOTES) ?>', '<?= substr($slot['start_time'], 0, 5) ?> الی <?= substr($slot['end_time'], 0, 5) ?>')" class="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 font-bold text-[10px] cursor-pointer">
                                                             تیم 🏆
                                                         </button>
+                                                    <?php elseif (!$isBlocked && $isTeam && intval($slot['booked_count'] ?? 0) === 0): ?>
+                                                        <form method="POST" action="?tab=welfare" class="inline" onsubmit="return confirm('آیا انحصار تیم ورزشی برای این سانس لغو شود؟');">
+                                                            <input type="hidden" name="action_release_team_slot" value="1">
+                                                            <input type="hidden" name="slot_id" value="<?= $slot['id'] ?>">
+                                                            <button type="submit" class="px-2 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500 text-cyan-300 hover:text-slate-950 font-bold text-[10px] cursor-pointer">
+                                                                آزادسازی تیم ↩️
+                                                            </button>
+                                                        </form>
                                                     <?php endif; ?>
 
                                                     <?php if ($slot['booked_count'] > 0): ?>
@@ -5601,7 +6389,7 @@ foreach ($managers as $mRow) {
                         <h4 class="text-sm font-bold text-white flex items-center gap-2">
                             <span>📋</span>
                             <span>لیست نوبت‌های رزرو شده دانشجویان در سالن بدنسازی</span>
-                            <span class="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-indigo-500/20 text-indigo-300">
+                            <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-500/20 text-indigo-300">
                                 <?= count($gymBookings) ?> نوبت
                             </span>
                         </h4>
@@ -5631,23 +6419,23 @@ foreach ($managers as $mRow) {
                                     <?php foreach ($gymBookings as $bk): ?>
                                         <tr class="hover:bg-slate-800/40">
                                             <td class="p-3">
-                                                <strong class="font-mono text-cyan-300 block"><?= htmlspecialchars($bk['tracking_code']) ?></strong>
-                                                <span class="text-[9px] font-mono text-slate-500 truncate max-w-[120px] block" title="<?= htmlspecialchars($bk['booking_token']) ?>">
+                                                <strong class="text-cyan-300 block"><?= htmlspecialchars($bk['tracking_code']) ?></strong>
+                                                <span class="text-[9px] text-slate-500 truncate max-w-[120px] block" title="<?= htmlspecialchars($bk['booking_token']) ?>">
                                                     <?= substr($bk['booking_token'], 0, 16) ?>...
                                                 </span>
                                             </td>
 
                                             <td class="p-3">
                                                 <span class="font-bold text-white block"><?= htmlspecialchars($bk['student_name']) ?></span>
-                                                <span class="font-mono text-slate-400 text-[10px]">ش.د: <?= htmlspecialchars($bk['student_id']) ?> | <?= htmlspecialchars($bk['field_of_study'] ?? '') ?></span>
+                                                <span class="text-slate-400 text-[10px]">ش.د: <?= htmlspecialchars($bk['student_id']) ?> | <?= htmlspecialchars($bk['field_of_study'] ?? '') ?></span>
                                             </td>
 
-                                            <td class="p-3 font-mono">
+                                            <td class="p-3">
                                                 <span class="text-amber-300 font-bold"><?= htmlspecialchars($bk['slot_date_jalali']) ?></span>
                                                 <span class="text-slate-300 block text-[11px]"><?= htmlspecialchars($bk['start_time']) ?> الی <?= htmlspecialchars($bk['end_time']) ?></span>
                                             </td>
 
-                                            <td class="p-3 font-mono">
+                                            <td class="p-3">
                                                 <strong class="text-emerald-400"><?= number_format($bk['amount_paid_rials']) ?></strong>
                                                 <span class="text-slate-400 text-[10px]">ریال</span>
                                             </td>
@@ -5681,7 +6469,7 @@ foreach ($managers as $mRow) {
                                             <td class="p-3 text-center">
                                                 <?php if ($bk['status'] === 'confirmed'): ?>
                                                     <!-- دکمه لغو نوبت تکی دانشجو با عودت به کیف پول -->
-                                                    <form method="POST" action="?tab=welfare" onsubmit="return confirm('آیا از لغو نوبت دانشجو «<?= htmlspecialchars($bk['student_name']) ?>» (کد پیگیری: <?= htmlspecialchars($bk['tracking_code']) ?>) و بازگرداندن مبلغ <?= number_format($bk['amount_paid_rials']) ?> ریال به کیف پول او اطمینان دارید؟');" class="inline">
+                                                    <form method="POST" action="?tab=welfare" onsubmit="return confirm('آیا از لغو نوبت دانشجو «<?= htmlspecialchars($bk['student_name'] ?? '', ENT_QUOTES) ?>» (کد پیگیری: <?= htmlspecialchars($bk['tracking_code'] ?? '', ENT_QUOTES) ?>) و بازگرداندن مبلغ <?= number_format($bk['amount_paid_rials'] ?? 0) ?> ریال به کیف پول او اطمینان دارید؟');" class="inline">
                                                         <input type="hidden" name="action_cancel_single_booking" value="1">
                                                         <input type="hidden" name="booking_id" value="<?= $bk['id'] ?>">
                                                         <button type="submit" class="px-2.5 py-1 bg-rose-500/20 hover:bg-rose-500 text-rose-300 hover:text-white rounded-lg text-[10px] font-bold transition-all cursor-pointer shadow-xs" title="لغو این نوبت و عودت مستقیم وجه به کیف پول دانشجو">
@@ -5689,7 +6477,7 @@ foreach ($managers as $mRow) {
                                                         </button>
                                                     </form>
                                                 <?php elseif ($bk['status'] === 'cancelled_by_manager'): ?>
-                                                    <span class="text-rose-400 font-mono text-[10px] font-bold">لغو و تسویه شده ✓</span>
+                                                    <span class="text-rose-400 text-[10px] font-bold">لغو و تسویه شده ✓</span>
                                                 <?php else: ?>
                                                     <span class="text-slate-500 text-[10px]">-</span>
                                                 <?php endif; ?>
@@ -5704,6 +6492,330 @@ foreach ($managers as $mRow) {
             </div>
             <?php endif; ?>
 
+            <!-- ===================== TAB: ACADEMIC TERMS & COURSES (مدیریت فصول تحصیلی) ===================== -->
+            <?php if (in_array('academic_terms', $allowedManagerTabs, true)): ?>
+            <div id="tab-academic_terms" class="tab-pane hidden space-y-6">
+                <!-- خلاصه وضعیت فصول تحصیلی -->
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div class="bg-[#0f172a] border border-slate-800 rounded-2xl p-4">
+                        <div class="text-[11px] text-slate-400 font-semibold">کل ترم‌های تعریف‌شده</div>
+                        <div class="mt-2 text-2xl font-black text-teal-300 tabular-nums"><?= count($academicTerms) ?></div>
+                        <div class="mt-1 text-[11px] text-slate-500">قابل انتخاب در صفحه ثبت‌نام</div>
+                    </div>
+                    <div class="bg-[#0f172a] border border-slate-800 rounded-2xl p-4">
+                        <div class="text-[11px] text-slate-400 font-semibold">مجموع دروس کاردانی و کارشناسی</div>
+                        <div class="mt-2 text-2xl font-black text-indigo-300 tabular-nums"><?= $totalTermCoursesCount ?></div>
+                        <div class="mt-1 text-[11px] text-slate-500">ثبت‌شده روی فصول تحصیلی</div>
+                    </div>
+                    <div class="bg-[#0f172a] border border-slate-800 rounded-2xl p-4">
+                        <div class="text-[11px] text-slate-400 font-semibold">دانشجویان ثبت‌نامی بر اساس ترم</div>
+                        <div class="mt-2 text-2xl font-black text-amber-300 tabular-nums"><?= array_sum($termStudentCounts) ?></div>
+                        <div class="mt-1 text-[11px] text-slate-500">ثبت‌شده از صفحه ثبت‌نام دانشجو</div>
+                    </div>
+                </div>
+
+                <!-- ردیف دو فرم اصلی: افزودن ترم جدید + افزودن درس به ترم -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <!-- ۱. فرم افزودن ترم جدید -->
+                    <div class="bg-[#1e293b]/70 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+                        <div class="border-b border-slate-800 pb-3">
+                            <h3 class="text-sm font-bold text-white flex items-center gap-2">
+                                <span>🗓️</span>
+                                <span>افزودن ترم / فصل تحصیلی جدید</span>
+                            </h3>
+                            <p class="text-[11px] text-slate-400 mt-0.5">کد ترم، فصل («مهر» یا «بهمن») و سال تحصیلی را مشخص کنید تا در صفحه ثبت‌نام نمایش داده شود.</p>
+                        </div>
+
+                        <form method="POST" class="space-y-3.5 text-xs">
+                            <input type="hidden" name="action_add_academic_term" value="1">
+                            <input type="hidden" name="term_season" id="term-season-inp" value="مهر">
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                    <label class="block text-slate-300 font-semibold mb-1">کد ترم تحصیلی *</label>
+                                    <input type="text" name="term_code" id="term-code-inp" required placeholder="مثال: 4041 یا 4042" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl outline-none focus:border-cyan-500" dir="ltr">
+                                </div>
+                                <div>
+                                    <label class="block text-slate-300 font-semibold mb-1">سال تحصیلی (از سال — تا سال) *</label>
+                                    <div class="flex items-center gap-2" dir="ltr">
+                                        <input type="text" name="academic_year_start" id="term-year-start-inp" value="1404" maxlength="4" inputmode="numeric" required placeholder="1404" oninput="syncAcademicYearEnd(this.value)" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl text-center outline-none focus:border-cyan-500">
+                                        <span class="text-slate-400 font-bold shrink-0">-</span>
+                                        <input type="text" name="academic_year_end" id="term-year-end-inp" value="1405" maxlength="4" inputmode="numeric" required placeholder="1405" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl text-center outline-none focus:border-cyan-500">
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="flex items-center gap-1.5 flex-wrap text-[10px]">
+                                <span class="text-slate-400">انتخاب سریع سال:</span>
+                                <button type="button" onclick="setAcademicYearPair('1403', '1404')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer">1403-1404</button>
+                                <button type="button" onclick="setAcademicYearPair('1404', '1405')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-teal-300 border border-teal-500/40 cursor-pointer">1404-1405</button>
+                                <button type="button" onclick="setAcademicYearPair('1405', '1406')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer">1405-1406</button>
+                            </div>
+
+                            <div>
+                                <label class="block text-slate-300 font-semibold mb-1.5">فصل شروع ترم *</label>
+                                <div class="grid grid-cols-2 gap-2.5">
+                                    <button type="button" id="term-season-btn-mehr" onclick="setAcademicTermSeason('مهر')" class="p-2.5 rounded-xl border border-amber-500/40 bg-amber-600 text-white font-bold text-center transition-all cursor-pointer">
+                                        🍂 نیم‌سال اول (مهر)
+                                    </button>
+                                    <button type="button" id="term-season-btn-bahman" onclick="setAcademicTermSeason('بهمن')" class="p-2.5 rounded-xl border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-700 font-bold text-center transition-all cursor-pointer">
+                                        ❄️ نیم‌سال دوم (بهمن)
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div>
+                                <label class="block text-slate-300 font-semibold mb-1">عنوان نمایشی ترم (اختیاری - در صورت خالی بودن خودکار ساخته می‌شود)</label>
+                                <input type="text" name="term_title" placeholder="مثال: ترم مهر 1404-1405" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl outline-none focus:border-cyan-500">
+                            </div>
+
+                            <label class="flex items-center gap-2 p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 cursor-pointer">
+                                <input type="checkbox" name="term_is_active" value="1" checked class="w-4 h-4 rounded cursor-pointer">
+                                <span class="text-slate-200 font-semibold">فعال برای انتخاب در صفحه ثبت‌نام دانشجویان</span>
+                            </label>
+
+                            <div class="flex justify-end pt-1">
+                                <button type="submit" class="px-5 py-2.5 bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold rounded-xl shadow-md transition-all cursor-pointer">
+                                    + اضافه کردن ترم جدید
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+
+                    <!-- ۲. فرم افزودن دروس کاردانی یا کارشناسی به ترم -->
+                    <div id="term-course-form-card" class="bg-[#1e293b]/70 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+                        <div class="border-b border-slate-800 pb-3">
+                            <h3 class="text-sm font-bold text-white flex items-center gap-2">
+                                <span>📚</span>
+                                <span>افزودن دروس کاردانی / کارشناسی به ترم</span>
+                            </h3>
+                            <p class="text-[11px] text-slate-400 mt-0.5">دروس مقطع کاردانی یا کارشناسی هر ترم را تعریف کنید تا در ثبت‌نام دانشجو نمایش داده شود.</p>
+                        </div>
+
+                        <?php if (empty($academicTerms)): ?>
+                            <div class="p-4 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-semibold">
+                                ابتدا حداقل یک ترم تحصیلی در بخش «افزودن ترم جدید» ایجاد کنید.
+                            </div>
+                        <?php else: ?>
+                            <form method="POST" class="space-y-3.5 text-xs">
+                                <input type="hidden" name="action_add_term_course" value="1">
+                                <input type="hidden" name="degree_level" id="course-degree-inp" value="کاردانی">
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div>
+                                        <label class="block text-slate-300 font-semibold mb-1">انتخاب ترم تحصیلی *</label>
+                                        <select name="term_id" id="course-term-select" required class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl outline-none focus:border-indigo-500">
+                                            <?php foreach ($academicTerms as $at): ?>
+                                                <option value="<?= (int)$at['id'] ?>">
+                                                    <?= htmlspecialchars($at['title']) ?> (کد: <?= htmlspecialchars($at['term_code']) ?>)
+                                                </option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label class="block text-slate-300 font-semibold mb-1">مقطع تحصیلی درس *</label>
+                                        <div class="grid grid-cols-2 gap-2">
+                                            <button type="button" id="deg-btn-kardani" onclick="setCourseDegreeLevel('کاردانی')" class="p-2 rounded-xl border border-emerald-500/40 bg-emerald-600 text-white font-bold text-center transition-all cursor-pointer">
+                                                🎓 کاردانی
+                                            </button>
+                                            <button type="button" id="deg-btn-karshenasi" onclick="setCourseDegreeLevel('کارشناسی')" class="p-2 rounded-xl border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-700 font-bold text-center transition-all cursor-pointer">
+                                                🏛 کارشناسی
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                    <div class="sm:col-span-2">
+                                        <label class="block text-slate-300 font-semibold mb-1">نام درس *</label>
+                                        <input type="text" name="course_name" id="course-name-inp" required placeholder="مثال: برنامه‌نویسی پیشرفته، ریاضی مهندسی..." class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl outline-none focus:border-indigo-500">
+                                    </div>
+                                    <div>
+                                        <label class="block text-slate-300 font-semibold mb-1">تعداد واحد</label>
+                                        <input type="number" name="unit_count" min="1" max="10" value="3" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl text-center outline-none focus:border-indigo-500">
+                                    </div>
+                                </div>
+
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div>
+                                        <label class="block text-slate-300 font-semibold mb-1">کد درس (اختیاری)</label>
+                                        <input type="text" name="course_code" placeholder="مثال: CS-102" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl outline-none focus:border-indigo-500" dir="ltr">
+                                    </div>
+                                    <div>
+                                        <label class="block text-slate-300 font-semibold mb-1">رشته مرتبط (اختیاری)</label>
+                                        <input type="text" name="course_field_of_study" placeholder="مثال: مهندسی کامپیوتر یا عمومی" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl outline-none focus:border-indigo-500">
+                                    </div>
+                                </div>
+
+                                <div class="flex justify-end pt-1">
+                                    <button type="submit" class="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl shadow-md transition-all cursor-pointer">
+                                        + افزودن درس به ترم انتخابی
+                                    </button>
+                                </div>
+                            </form>
+                        <?php endif; ?>
+                    </div>
+                </div>
+
+                <!-- فهرست ترم‌های تحصیلی و دروس کاردانی/کارشناسی هر ترم -->
+                <div class="bg-[#1e293b]/70 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+                    <div class="flex items-center justify-between border-b border-slate-800 pb-3 flex-wrap gap-2">
+                        <div>
+                            <h3 class="text-sm font-bold text-white">فهرست فصول تحصیلی و دروس ارائه‌شده</h3>
+                            <p class="text-[11px] text-slate-400 mt-0.5">مدیریت ترم‌های مهر و بهمن، کد ترم، و دروس تفکیکی مقاطع کاردانی و کارشناسی</p>
+                        </div>
+                        <span class="px-2.5 py-1 bg-teal-500/20 text-teal-300 border border-teal-500/30 rounded-full text-xs font-bold">
+                            <?= count($academicTerms) ?> فصل تحصیلی
+                        </span>
+                    </div>
+
+                    <?php if (empty($academicTerms)): ?>
+                        <div class="p-6 text-center text-xs text-slate-400 bg-slate-900/80 border border-slate-800 rounded-xl">
+                            هنوز هیچ ترم تحصیلی ثبت نشده است. از فرم بالا اولین ترم (مثلاً مهر یا بهمن 1404-1405) را اضافه کنید.
+                        </div>
+                    <?php else: ?>
+                        <div class="space-y-4">
+                            <?php foreach ($academicTerms as $at): ?>
+                                <?php
+                                    $tid = (int)$at['id'];
+                                    $isMehr = (($at['season'] ?? 'مهر') === 'مهر');
+                                    $isTermActive = !empty($at['is_active']);
+                                    $kardaniCourses = $termCoursesByTerm[$tid]['کاردانی'] ?? [];
+                                    $karshenasiCourses = $termCoursesByTerm[$tid]['کارشناسی'] ?? [];
+                                    $regCount = $termStudentCounts[$tid] ?? 0;
+                                ?>
+                                <div class="p-5 rounded-2xl bg-slate-900/90 border <?= $isTermActive ? 'border-slate-700' : 'border-slate-800 opacity-75' ?> space-y-4 shadow-md">
+                                    <!-- هدر کارت ترم -->
+                                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                                        <div class="flex items-center gap-2.5 flex-wrap">
+                                            <span class="px-2.5 py-1 rounded-lg text-xs font-bold border <?= $isMehr ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' ?>">
+                                                <?= $isMehr ? '🍂 ترم مهر' : '❄️ ترم بهمن' ?>
+                                            </span>
+                                            <h4 class="text-sm font-black text-white"><?= htmlspecialchars($at['title']) ?></h4>
+                                            <span class="px-2.5 py-0.5 rounded-lg bg-slate-800 text-indigo-300 border border-slate-700 text-[11px] font-bold">
+                                                کد ترم: <?= htmlspecialchars($at['term_code']) ?>
+                                            </span>
+                                            <span class="px-2 py-0.5 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 text-[11px]">
+                                                سال: <?= htmlspecialchars($at['academic_year']) ?>
+                                            </span>
+                                            <span class="px-2 py-0.5 rounded-lg text-[10px] font-bold border <?= $isTermActive ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' : 'bg-slate-800 text-slate-400 border-slate-700' ?>">
+                                                <?= $isTermActive ? '🟢 فعال در ثبت‌نام' : '⚪ غیرفعال' ?>
+                                            </span>
+                                            <span class="px-2 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 text-[10px] font-bold">
+                                                <?= $regCount ?> دانشجو
+                                            </span>
+                                        </div>
+
+                                        <div class="flex items-center gap-2 shrink-0 flex-wrap">
+                                            <form method="POST" class="inline">
+                                                <input type="hidden" name="action_toggle_academic_term" value="1">
+                                                <input type="hidden" name="term_id" value="<?= $tid ?>">
+                                                <button type="submit" class="px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer <?= $isTermActive ? 'bg-slate-800 text-amber-300 border-slate-700 hover:bg-slate-700' : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-slate-800' ?>">
+                                                    <?= $isTermActive ? 'غیرفعال‌سازی' : 'فعال‌سازی در ثبت‌نام' ?>
+                                                </button>
+                                            </form>
+                                            <form method="POST" onsubmit="return confirm('آیا از حذف کامل «<?= htmlspecialchars($at['title'], ENT_QUOTES, 'UTF-8') ?>» و دروس آن اطمینان دارید؟');" class="inline">
+                                                <input type="hidden" name="action_delete_academic_term" value="1">
+                                                <input type="hidden" name="term_id" value="<?= $tid ?>">
+                                                <button type="submit" class="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 hover:bg-rose-600 hover:text-white transition-all cursor-pointer">
+                                                    🗑 حذف ترم
+                                                </button>
+                                            </form>
+                                        </div>
+                                    </div>
+
+                                    <!-- دروس کاردانی و کارشناسی ترم -->
+                                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                        <!-- ستون کاردانی -->
+                                        <div class="p-3.5 rounded-xl bg-slate-950/70 border border-emerald-500/30 space-y-2.5">
+                                            <div class="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                                                <div class="flex items-center gap-1.5">
+                                                    <span class="text-sm">🎓</span>
+                                                    <span class="text-xs font-bold text-emerald-300">دروس مقطع کاردانی</span>
+                                                    <span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold"><?= count($kardaniCourses) ?></span>
+                                                </div>
+                                                <button type="button" onclick="selectCourseFormTarget(<?= $tid ?>, 'کاردانی')" class="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-slate-800 text-[10px] font-bold cursor-pointer transition-all">
+                                                    + افزودن درس کاردانی
+                                                </button>
+                                            </div>
+
+                                            <?php if (empty($kardaniCourses)): ?>
+                                                <p class="text-[11px] text-slate-500 py-2">هنوز درسی برای مقطع کاردانی در این ترم ثبت نشده است.</p>
+                                            <?php else: ?>
+                                                <div class="space-y-1.5">
+                                                    <?php foreach ($kardaniCourses as $kc): ?>
+                                                        <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs">
+                                                            <div class="min-w-0">
+                                                                <div class="font-bold text-slate-200 truncate"><?= htmlspecialchars($kc['course_name']) ?></div>
+                                                                <div class="text-[10px] text-slate-400 flex items-center gap-2 flex-wrap mt-0.5">
+                                                                    <span><?= intval($kc['unit_count']) ?> واحد</span>
+                                                                    <?php if (!empty($kc['course_code'])): ?>
+                                                                        <span class="text-emerald-300">کد: <?= htmlspecialchars($kc['course_code']) ?></span>
+                                                                    <?php endif; ?>
+                                                                    <?php if (!empty($kc['field_of_study'])): ?>
+                                                                        <span>· <?= htmlspecialchars($kc['field_of_study']) ?></span>
+                                                                    <?php endif; ?>
+                                                                </div>
+                                                            </div>
+                                                            <form method="POST" onsubmit="return confirm('آیا این درس حذف شود؟');" class="inline shrink-0">
+                                                                <input type="hidden" name="action_delete_term_course" value="1">
+                                                                <input type="hidden" name="course_id" value="<?= (int)$kc['id'] ?>">
+                                                                <button type="submit" class="text-slate-500 hover:text-rose-400 text-xs cursor-pointer p-1" title="حذف درس">✕</button>
+                                                            </form>
+                                                        </div>
+                                                    <?php endforeach; ?>
+                                                </div>
+                                            <?php endif; ?>
+                                        </div>
+
+                                        <!-- ستون کارشناسی -->
+                                        <div class="p-3.5 rounded-xl bg-slate-950/70 border border-indigo-500/30 space-y-2.5">
+                                            <div class="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                                                <div class="flex items-center gap-1.5">
+                                                    <span class="text-sm">🏛</span>
+                                                    <span class="text-xs font-bold text-indigo-300">دروس مقطع کارشناسی</span>
+                                                    <span class="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 text-[10px] font-bold"><?= count($karshenasiCourses) ?></span>
+                                                </div>
+                                                <button type="button" onclick="selectCourseFormTarget(<?= $tid ?>, 'کارشناسی')" class="px-2.5 py-1 rounded-lg bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 hover:bg-slate-800 text-[10px] font-bold cursor-pointer transition-all">
+                                                    + افزودن درس کارشناسی
+                                                </button>
+                                            </div>
+
+                                            <?php if (empty($karshenasiCourses)): ?>
+                                                <p class="text-[11px] text-slate-500 py-2">هنوز درسی برای مقطع کارشناسی در این ترم ثبت نشده است.</p>
+                                            <?php else: ?>
+                                                <div class="space-y-1.5">
+                                                    <?php foreach ($karshenasiCourses as $bc): ?>
+                                                        <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs">
+                                                            <div class="min-w-0">
+                                                                <div class="font-bold text-slate-200 truncate"><?= htmlspecialchars($bc['course_name']) ?></div>
+                                                                <div class="text-[10px] text-slate-400 flex items-center gap-2 flex-wrap mt-0.5">
+                                                                    <span><?= intval($bc['unit_count']) ?> واحد</span>
+                                                                    <?php if (!empty($bc['course_code'])): ?>
+                                                                        <span class="text-indigo-300">کد: <?= htmlspecialchars($bc['course_code']) ?></span>
+                                                                    <?php endif; ?>
+                                                                    <?php if (!empty($bc['field_of_study'])): ?>
+                                                                        <span>· <?= htmlspecialchars($bc['field_of_study']) ?></span>
+                                                                    <?php endif; ?>
+                                                                </div>
+                                                            </div>
+                                                            <form method="POST" onsubmit="return confirm('آیا این درس حذف شود؟');" class="inline shrink-0">
+                                                                <input type="hidden" name="action_delete_term_course" value="1">
+                                                                <input type="hidden" name="course_id" value="<?= (int)$bc['id'] ?>">
+                                                                <button type="submit" class="text-slate-500 hover:text-rose-400 text-xs cursor-pointer p-1" title="حذف درس">✕</button>
+                                                            </form>
+                                                        </div>
+                                                    <?php endforeach; ?>
+                                                </div>
+                                            <?php endif; ?>
+                                        </div>
+                                    </div>
+                                </div>
+                            <?php endforeach; ?>
+                        </div>
+                    <?php endif; ?>
+                </div>
+            </div>
+            <?php endif; ?>
+
             <!-- ===================== TAB 11: JWT AUTHORIZATION & RBAC ===================== -->
             <?php if (in_array('authjwt', $allowedManagerTabs, true)): ?>
             <div id="tab-authjwt" class="tab-pane hidden space-y-6">
@@ -5711,22 +6823,22 @@ foreach ($managers as $mRow) {
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                     <div class="bg-[#0f172a] border border-slate-800 rounded-2xl p-4">
                         <div class="text-[11px] text-slate-400 font-semibold">توکن‌های JWT فعال</div>
-                        <div class="mt-2 text-2xl font-black text-emerald-400 font-mono tabular-nums"><?= number_format($jwtActiveCount) ?></div>
+                        <div class="mt-2 text-2xl font-black text-emerald-400 tabular-nums"><?= number_format($jwtActiveCount) ?></div>
                         <div class="mt-1 text-[11px] text-slate-500">دارای اعتبار زمانی و ابطال‌نشده</div>
                     </div>
                     <div class="bg-[#0f172a] border border-slate-800 rounded-2xl p-4">
                         <div class="text-[11px] text-slate-400 font-semibold">توکن‌های لغو / ابطال‌شده</div>
-                        <div class="mt-2 text-2xl font-black text-rose-400 font-mono tabular-nums"><?= number_format($jwtRevokedCount) ?></div>
+                        <div class="mt-2 text-2xl font-black text-rose-400 tabular-nums"><?= number_format($jwtRevokedCount) ?></div>
                         <div class="mt-1 text-[11px] text-slate-500">قطع دسترسی لحظه‌ای در MySQL</div>
                     </div>
                     <div class="bg-[#0f172a] border border-slate-800 rounded-2xl p-4">
                         <div class="text-[11px] text-slate-400 font-semibold">مجوزهای فعال ماتریس RBAC</div>
-                        <div class="mt-2 text-2xl font-black text-indigo-400 font-mono tabular-nums"><?= number_format($rbacActiveCount) ?></div>
+                        <div class="mt-2 text-2xl font-black text-indigo-400 tabular-nums"><?= number_format($rbacActiveCount) ?></div>
                         <div class="mt-1 text-[11px] text-slate-500">تنظیم‌شده روی ۳ نقش اصلی سامانه</div>
                     </div>
                     <div class="bg-[#0f172a] border border-slate-800 rounded-2xl p-4">
                         <div class="text-[11px] text-slate-400 font-semibold">رویدادهای ممیزی امنیتی</div>
-                        <div class="mt-2 text-2xl font-black text-amber-400 font-mono tabular-nums"><?= number_format(count($authAuditLogs)) ?></div>
+                        <div class="mt-2 text-2xl font-black text-amber-400 tabular-nums"><?= number_format(count($authAuditLogs)) ?></div>
                         <div class="mt-1 text-[11px] text-slate-500">صدور، ابطال و کنترل خطاهای 401/403</div>
                     </div>
                 </div>
@@ -5736,9 +6848,9 @@ foreach ($managers as $mRow) {
                     <div class="space-y-1.5">
                         <div class="flex items-center gap-2 flex-wrap">
                             <h3 class="text-sm font-bold text-white">نشست JWT فعال شما (الگوریتم HS256)</h3>
-                            <span class="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono text-[11px]">HS256 · HttpOnly + Bearer</span>
+                            <span class="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px]">HS256 · HttpOnly + Bearer</span>
                         </div>
-                        <div class="text-xs text-slate-400 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums">
+                        <div class="text-xs text-slate-400 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums">
                             <span>شناسه JTI: <strong class="text-slate-200"><?= htmlspecialchars($jwtAuth['jti']) ?></strong></span>
                             <span>صاحب توکن (sub): <strong class="text-slate-200"><?= htmlspecialchars($jwtAuth['sub']) ?></strong></span>
                             <span>انقضا: <strong class="text-emerald-300"><?= htmlspecialchars(date('Y-m-d H:i', (int)$jwtAuth['exp'])) ?></strong></span>
@@ -5832,17 +6944,17 @@ foreach ($managers as $mRow) {
                                                         <span class="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[10px]">نشست جاری</span>
                                                     <?php endif; ?>
                                                 </div>
-                                                <div class="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5"><?= htmlspecialchars($tok['subject_id']) ?> · IP: <?= htmlspecialchars($tok['ip_address'] ?? '-') ?></div>
+                                                <div class="text-[11px] text-slate-400 tabular-nums mt-0.5"><?= htmlspecialchars($tok['subject_id']) ?> · IP: <?= htmlspecialchars($tok['ip_address'] ?? '-') ?></div>
                                             </td>
                                             <td class="p-3">
                                                 <span class="px-2 py-0.5 rounded border text-[11px] font-bold <?= $tok['role'] === 'manager' ? 'bg-indigo-950/70 text-indigo-300 border-indigo-500/30' : ($tok['role'] === 'supervisor' ? 'bg-amber-950/70 text-amber-300 border-amber-500/30' : 'bg-emerald-950/70 text-emerald-300 border-emerald-500/30') ?>">
                                                     <?= $roleFa ?>
                                                 </span>
                                             </td>
-                                            <td class="p-3 font-mono tabular-nums text-[11px] text-slate-300">
+                                            <td class="p-3 tabular-nums text-[11px] text-slate-300">
                                                 <?= htmlspecialchars(substr($tok['jti'], 0, 12)) ?>...
                                             </td>
-                                            <td class="p-3 font-mono tabular-nums text-[11px] text-slate-400">
+                                            <td class="p-3 tabular-nums text-[11px] text-slate-400">
                                                 <div>صدور: <?= htmlspecialchars(date('m/d H:i', (int)$tok['issued_at'])) ?></div>
                                                 <div>انقضا: <?= htmlspecialchars(date('m/d H:i', (int)$tok['expires_at'])) ?></div>
                                             </td>
@@ -5947,7 +7059,7 @@ foreach ($managers as $mRow) {
                                                     <?php endif; ?>
                                                     <div class="min-w-0">
                                                         <div class="text-slate-200 font-semibold leading-snug"><?= htmlspecialchars($rp['permission_label']) ?></div>
-                                                        <div class="text-[10px] font-mono text-slate-500 mt-0.5"><?= htmlspecialchars($rp['permission_key']) ?><?= $isLocked ? ' (الزامی)' : '' ?></div>
+                                                        <div class="text-[10px] text-slate-500 mt-0.5"><?= htmlspecialchars($rp['permission_key']) ?><?= $isLocked ? ' (الزامی)' : '' ?></div>
                                                     </div>
                                                 </label>
                                             <?php endforeach; ?>
@@ -6031,8 +7143,8 @@ foreach ($managers as $mRow) {
                                                 <div class="font-bold text-white leading-snug"><?= htmlspecialchars($cfg['action_label']) ?></div>
                                                 <div class="flex flex-wrap items-center gap-1.5 mt-1">
                                                     <span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[10px]"><?= htmlspecialchars($cfg['category']) ?></span>
-                                                    <span class="text-[10px] font-mono text-indigo-300"><?= htmlspecialchars($aKey) ?></span>
-                                                    <span class="text-[10px] font-mono <?= $rbacOk ? 'text-emerald-400' : 'text-rose-400' ?>">
+                                                    <span class="text-[10px] text-indigo-300"><?= htmlspecialchars($aKey) ?></span>
+                                                    <span class="text-[10px] <?= $rbacOk ? 'text-emerald-400' : 'text-rose-400' ?>">
                                                         [<?= htmlspecialchars($cfg['permission_key']) ?>: <?= $rbacOk ? 'مجاز در RBAC' : 'بسته در RBAC' ?>]
                                                     </span>
                                                 </div>
@@ -6057,7 +7169,7 @@ foreach ($managers as $mRow) {
                                                            min="0"
                                                            max="100000"
                                                            value="<?= (int)$cfg['max_count'] ?>"
-                                                           class="w-20 px-2 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white font-mono tabular-nums focus:ring-2 focus:ring-indigo-500">
+                                                           class="w-20 px-2 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white tabular-nums focus:ring-2 focus:ring-indigo-500">
                                                     <span class="text-[11px] text-slate-400">بار</span>
                                                 </div>
                                             </td>
@@ -6069,13 +7181,13 @@ foreach ($managers as $mRow) {
                                                            min="1"
                                                            max="3650"
                                                            value="<?= (int)$cfg['window_days'] ?>"
-                                                           class="w-16 px-2 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white font-mono tabular-nums focus:ring-2 focus:ring-indigo-500">
+                                                           class="w-16 px-2 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white tabular-nums focus:ring-2 focus:ring-indigo-500">
                                                     <span class="text-[11px] text-slate-400">روز</span>
                                                     <div class="flex items-center gap-1 mr-1">
                                                         <?php foreach ([1, 7, 30, 90] as $presetDay): ?>
                                                             <button type="button"
                                                                     onclick="setActionWindowDays('limitWinDays_<?= $limitIdx ?>', <?= $presetDay ?>)"
-                                                                    class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/40 text-slate-300 hover:text-white border border-slate-700 text-[10px] font-mono tabular-nums cursor-pointer transition-colors">
+                                                                    class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/40 text-slate-300 hover:text-white border border-slate-700 text-[10px] tabular-nums cursor-pointer transition-colors">
                                                                 <?= $presetDay ?>
                                                             </button>
                                                         <?php endforeach; ?>
@@ -6122,7 +7234,7 @@ foreach ($managers as $mRow) {
                                        list="rateLimitStudentDatalist"
                                        required
                                        placeholder="شماره دانشجویی یا کد ملی را انتخاب یا وارد کنید..."
-                                       class="w-full h-10 px-3 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white font-mono focus:ring-2 focus:ring-amber-500">
+                                       class="w-full h-10 px-3 bg-slate-900 border border-slate-700 rounded-xl text-xs text-white focus:ring-2 focus:ring-amber-500">
                                 <datalist id="rateLimitStudentDatalist">
                                     <?php foreach ($rateLimitStudentsList as $stOpt): ?>
                                         <option value="<?= htmlspecialchars($stOpt['student_id']) ?>"><?= htmlspecialchars($stOpt['full_name'] . ' — کدملی: ' . $stOpt['national_id']) ?></option>
@@ -6149,7 +7261,7 @@ foreach ($managers as $mRow) {
                             <div class="flex flex-wrap items-center justify-between gap-2">
                                 <div class="flex items-center gap-2">
                                     <span class="text-[11px] font-bold text-slate-300">دانشجویان دارای مصرف فعال در پنجره زمانی:</span>
-                                    <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[10px] font-mono tabular-nums">
+                                    <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[10px] tabular-nums">
                                         <?= count($studentActiveUsageByStudent) ?> دانشجو
                                     </span>
                                 </div>
@@ -6180,7 +7292,7 @@ foreach ($managers as $mRow) {
                                             <?php foreach ($studentActiveUsageByStudent as $stuUsage): ?>
                                                 <tr class="hover:bg-slate-900/40 transition-colors">
                                                     <td class="p-2.5 align-top font-bold text-white whitespace-nowrap"><?= htmlspecialchars($stuUsage['full_name']) ?></td>
-                                                    <td class="p-2.5 align-top font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                                                    <td class="p-2.5 align-top tabular-nums text-slate-300 whitespace-nowrap">
                                                         <span><?= htmlspecialchars($stuUsage['student_id']) ?></span>
                                                         <span class="text-slate-500 mr-1">/ <?= htmlspecialchars($stuUsage['national_id']) ?></span>
                                                     </td>
@@ -6194,7 +7306,7 @@ foreach ($managers as $mRow) {
                                                                     <input type="hidden" name="target_student_id" value="<?= htmlspecialchars($stuUsage['student_id']) ?>">
                                                                     <input type="hidden" name="target_action_key" value="<?= htmlspecialchars($actItem['action_key']) ?>">
                                                                     <span><?= htmlspecialchars($actItem['action_label']) ?>:</span>
-                                                                    <span class="font-mono tabular-nums font-bold"><?= (int)$actItem['hits'] ?><?= $actItem['is_limit_enabled'] ? '/' . (int)$actItem['max_count'] : '' ?></span>
+                                                                    <span class="tabular-nums font-bold"><?= (int)$actItem['hits'] ?><?= $actItem['is_limit_enabled'] ? '/' . (int)$actItem['max_count'] : '' ?></span>
                                                                     <button type="submit" title="بازنشانی فقط همین اکشن" class="mr-0.5 px-1.5 py-0.5 rounded bg-slate-950/60 hover:bg-amber-600 text-amber-300 hover:text-white cursor-pointer transition-colors font-bold text-[10px]">
                                                                         ریست
                                                                     </button>
@@ -6249,20 +7361,20 @@ foreach ($managers as $mRow) {
                                         $stCode = (int)$logRow['http_status'];
                                     ?>
                                         <tr class="hover:bg-slate-900/50">
-                                            <td class="p-2.5 font-mono text-[11px] text-indigo-300"><?= htmlspecialchars($logRow['event_type']) ?></td>
-                                            <td class="p-2.5 font-mono tabular-nums text-[11px] text-slate-300">
+                                            <td class="p-2.5 text-[11px] text-indigo-300"><?= htmlspecialchars($logRow['event_type']) ?></td>
+                                            <td class="p-2.5 tabular-nums text-[11px] text-slate-300">
                                                 <?= htmlspecialchars($logRow['actor_id'] ?? '-') ?> (<?= htmlspecialchars($logRow['actor_role'] ?? '-') ?>)
                                             </td>
                                             <td class="p-2.5 text-slate-200">
                                                 <div><?= htmlspecialchars($logRow['detail']) ?></div>
-                                                <div class="text-[10px] font-mono text-slate-500"><?= htmlspecialchars($logRow['endpoint'] ?? '') ?></div>
+                                                <div class="text-[10px] text-slate-500"><?= htmlspecialchars($logRow['endpoint'] ?? '') ?></div>
                                             </td>
-                                            <td class="p-2.5 font-mono tabular-nums">
+                                            <td class="p-2.5 tabular-nums">
                                                 <span class="px-2 py-0.5 rounded text-[11px] font-bold <?= $stCode >= 400 ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30' : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' ?>">
                                                     <?= $stCode ?>
                                                 </span>
                                             </td>
-                                            <td class="p-2.5 font-mono tabular-nums text-[11px] text-slate-400" dir="ltr"><?= htmlspecialchars($logRow['created_at']) ?></td>
+                                            <td class="p-2.5 tabular-nums text-[11px] text-slate-400" dir="ltr"><?= htmlspecialchars($logRow['created_at']) ?></td>
                                         </tr>
                                     <?php endforeach; ?>
                                 <?php endif; ?>
@@ -6286,7 +7398,7 @@ foreach ($managers as $mRow) {
                 <button type="button" onclick="closeTeamLockModal()" class="text-slate-400 hover:text-white font-bold cursor-pointer">✕</button>
             </div>
 
-            <div class="p-3 bg-slate-900 rounded-xl border border-slate-800 space-y-1 font-mono text-[11px]">
+            <div class="p-3 bg-slate-900 rounded-xl border border-slate-800 space-y-1 text-[11px]">
                 <div class="text-slate-300">روز و تاریخ سانس: <strong id="tlm-date" class="text-cyan-300"></strong></div>
                 <div class="text-slate-300">ساعت سانس: <strong id="tlm-time" class="text-amber-300"></strong></div>
                 <div id="team-lock-slot-info" class="text-slate-400 text-[10px] hidden"></div>
@@ -6379,7 +7491,7 @@ foreach ($managers as $mRow) {
             <p class="text-slate-300 leading-relaxed">
                 آیا از لغو نوبت‌های دانشجویان در سانس <strong id="csm-date" class="text-white"></strong> اطمینان دارید؟
                 <br>
-                تعداد <strong id="csm-count" class="text-amber-300 font-mono"></strong> دانشجو در این سانس ثبت‌نام کرده‌اند.
+                تعداد <strong id="csm-count" class="text-amber-300"></strong> دانشجو در این سانس ثبت‌نام کرده‌اند.
             </p>
 
             <form method="POST" action="?tab=welfare" class="space-y-4">
@@ -6434,7 +7546,7 @@ foreach ($managers as $mRow) {
                             <h3 class="text-xs text-slate-700 font-bold">اداره تربیت بدنی و امور رفاهی | جدول زمان‌بندی سالن بدنسازی پردیس</h3>
                         </div>
                     </div>
-                    <div class="text-left font-mono text-xs">
+                    <div class="text-left text-xs">
                         <div>تاریخ گزارش: <?= date('Y/m/d') ?></div>
                         <div>نوبت کاری: ۰۸:۰۰ الی ۲۲:۰۰</div>
                     </div>
@@ -6453,13 +7565,13 @@ foreach ($managers as $mRow) {
                     <tbody>
                         <?php foreach ($gymSlots as $s): ?>
                             <tr>
-                                <td class="p-2 border border-slate-300 font-bold"><?= $s['day_name_fa'] ?> (<?= $s['slot_date_jalali'] ?>)</td>
-                                <td class="p-2 border border-slate-300 font-mono"><?= substr($s['start_time'], 0, 5) ?> - <?= substr($s['end_time'], 0, 5) ?></td>
+                                <td class="p-2 border border-slate-300 font-bold"><?= htmlspecialchars($s['day_name_fa'] ?? '') ?> (<?= htmlspecialchars($s['slot_date_jalali'] ?? '') ?>)</td>
+                                <td class="p-2 border border-slate-300"><?= substr($s['start_time'], 0, 5) ?> - <?= substr($s['end_time'], 0, 5) ?></td>
                                 <td class="p-2 border border-slate-300">
-                                    <?= !empty($s['is_blocked']) ? 'تعطیل / ناهار' : (!empty($s['is_team_reserved']) ? 'اختصاصی تیم ورزشی' : 'آزاد عمومی') ?>
+                                    <?= !empty($s['is_blocked']) ? 'مسدود / تعطیل' : (!empty($s['is_team_reserved']) ? 'اختصاصی تیم ورزشی' : 'آزاد عمومی') ?>
                                 </td>
-                                <td class="p-2 border border-slate-300 font-mono"><?= $s['booked_count'] ?> از <?= $s['total_capacity'] ?> نفر</td>
-                                <td class="p-2 border border-slate-300"><?= htmlspecialchars($s['reserved_team_name'] ?? '-') ?></td>
+                                <td class="p-2 border border-slate-300"><?= intval($s['booked_count']) ?> از <?= intval($s['total_capacity']) ?> نفر</td>
+                                <td class="p-2 border border-slate-300"><?= htmlspecialchars($s['reserved_team_name'] ?: '-') ?></td>
                             </tr>
                         <?php endforeach; ?>
                     </tbody>
@@ -6527,7 +7639,7 @@ foreach ($managers as $mRow) {
                             <button type="button" onclick="setGuestDaysValue(60)" class="px-2.5 py-1 bg-slate-900 hover:bg-amber-500 hover:text-slate-950 border border-slate-700 text-white rounded-lg text-[11px] font-bold cursor-pointer transition-all">۶۰ روز (۲ ماه)</button>
                         </div>
                         <div class="flex items-center gap-2">
-                            <input type="number" id="guest_days_inp" name="guest_days" value="7" min="1" max="180" oninput="updateGuestEndDatePreview()" class="w-24 px-3 py-1.5 bg-slate-900 border border-amber-500/60 text-white font-mono font-bold text-center rounded-xl focus:border-amber-400 outline-none">
+                            <input type="number" id="guest_days_inp" name="guest_days" value="7" min="1" max="180" oninput="updateGuestEndDatePreview()" class="w-24 px-3 py-1.5 bg-slate-900 border border-amber-500/60 text-white font-bold text-center rounded-xl focus:border-amber-400 outline-none">
                             <span class="text-slate-300 text-xs">روز اقامت میهمانی</span>
                         </div>
                     </div>
@@ -6547,7 +7659,7 @@ foreach ($managers as $mRow) {
                             <!-- سلکت روز -->
                             <div>
                                 <label class="block text-[10px] text-amber-300/80 mb-1">روز:</label>
-                                <select id="guest_start_day" name="guest_start_day" onchange="updateGuestEndDatePreview()" class="w-full px-2.5 py-2 bg-slate-900 border border-amber-500/50 text-white rounded-xl text-xs font-mono font-bold focus:border-amber-400 outline-none cursor-pointer">
+                                <select id="guest_start_day" name="guest_start_day" onchange="updateGuestEndDatePreview()" class="w-full px-2.5 py-2 bg-slate-900 border border-amber-500/50 text-white rounded-xl text-xs font-bold focus:border-amber-400 outline-none cursor-pointer">
                                     <?php for ($d = 1; $d <= 31; $d++): ?>
                                         <option value="<?= sprintf('%02d', $d) ?>" <?= $d === $defJd ? 'selected' : '' ?>><?= $d ?></option>
                                     <?php endfor; ?>
@@ -6575,7 +7687,7 @@ foreach ($managers as $mRow) {
                             <!-- سلکت سال -->
                             <div>
                                 <label class="block text-[10px] text-amber-300/80 mb-1">سال:</label>
-                                <select id="guest_start_year" name="guest_start_year" onchange="updateGuestEndDatePreview()" class="w-full px-2.5 py-2 bg-slate-900 border border-amber-500/50 text-white rounded-xl text-xs font-mono font-bold focus:border-amber-400 outline-none cursor-pointer">
+                                <select id="guest_start_year" name="guest_start_year" onchange="updateGuestEndDatePreview()" class="w-full px-2.5 py-2 bg-slate-900 border border-amber-500/50 text-white rounded-xl text-xs font-bold focus:border-amber-400 outline-none cursor-pointer">
                                     <?php for ($yOpt = max(1402, $defJy - 2); $yOpt <= max(1408, $defJy + 3); $yOpt++): ?>
                                         <option value="<?= $yOpt ?>" <?= $yOpt === $defJy ? 'selected' : '' ?>><?= toPersianDigits((string)$yOpt) ?></option>
                                     <?php endfor; ?>
@@ -6592,7 +7704,7 @@ foreach ($managers as $mRow) {
                     <div id="guest-end-date-preview" class="p-3 bg-amber-900/30 rounded-xl border border-amber-500/40 text-xs text-amber-200 space-y-1.5 shadow-inner">
                         <div class="flex items-center justify-between border-b border-amber-500/20 pb-1.5">
                             <span class="text-slate-300">📅 شروع میهمانی:</span>
-                            <span id="preview-guest-start-date" class="font-mono font-bold text-amber-300"><?= toPersianDigits($defJStr) ?></span>
+                            <span id="preview-guest-start-date" class="font-bold text-amber-300"><?= toPersianDigits($defJStr) ?></span>
                         </div>
                         <div class="flex items-center justify-between border-b border-amber-500/20 pb-1.5">
                             <span class="text-slate-300">⏱ مدت زمان اقامت:</span>
@@ -6600,7 +7712,7 @@ foreach ($managers as $mRow) {
                         </div>
                         <div class="flex items-center justify-between pt-0.5">
                             <span class="font-bold text-amber-200">🏁 تاریخ پایان و سررسید:</span>
-                            <strong id="preview-guest-end-date" class="font-mono font-bold text-emerald-300 text-sm"><?= toPersianDigits($defJEndStr) ?></strong>
+                            <strong id="preview-guest-end-date" class="font-bold text-emerald-300 text-sm"><?= toPersianDigits($defJEndStr) ?></strong>
                         </div>
                         <p class="text-[10px] text-amber-300/70 pt-1 leading-relaxed">
                             ℹ️ پس از سررسید این تاریخ، وضعیت اسکان منقضی شده و دانشجو به صورت خودکار به لیست متقاضیان خوابگاه بازمی‌گردد.
@@ -6650,7 +7762,7 @@ foreach ($managers as $mRow) {
 
                 <div id="edit-guest-box" class="hidden p-3 bg-amber-950/40 border border-amber-500/40 rounded-xl space-y-2">
                     <label class="block text-amber-200 font-bold">روزهای باقی‌مانده میهمانی:</label>
-                    <input type="number" name="guest_days" id="edit-guest-days-val" value="7" min="1" max="90" class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 text-white rounded font-mono text-center">
+                    <input type="number" name="guest_days" id="edit-guest-days-val" value="7" min="1" max="90" class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 text-white rounded text-center">
                 </div>
 
                 <div class="flex justify-end gap-2 pt-2 border-t border-slate-700">
@@ -6685,7 +7797,7 @@ foreach ($managers as $mRow) {
                         <h2 class="text-xs font-bold text-indigo-900">گزارش رسمی سرشماری شبانه خوابگاه صمد</h2>
                         <span class="text-[11px] text-slate-600">صورتجلسه رسمی حضور و غیاب شبانه</span>
                     </div>
-                    <div class="text-left text-xs font-mono text-slate-700">
+                    <div class="text-left text-xs text-slate-700">
                         <div>تاریخ: <strong><?= htmlspecialchars($attendance_date) ?></strong></div>
                         <div>ساعت سرشماری: <strong>۲۳:۰۰</strong></div>
                     </div>
@@ -6714,9 +7826,9 @@ foreach ($managers as $mRow) {
                     <tbody class="divide-y divide-slate-200">
                         <?php foreach ($attendanceList as $idx => $att): ?>
                             <tr>
-                                <td class="p-2 border-l border-slate-200 text-center font-mono"><?= $idx + 1 ?></td>
+                                <td class="p-2 border-l border-slate-200 text-center"><?= $idx + 1 ?></td>
                                 <td class="p-2 border-l border-slate-200 font-bold"><?= htmlspecialchars($att['full_name']) ?></td>
-                                <td class="p-2 border-l border-slate-200 text-center font-mono"><?= htmlspecialchars($att['student_id']) ?></td>
+                                <td class="p-2 border-l border-slate-200 text-center"><?= htmlspecialchars($att['student_id']) ?></td>
                                 <td class="p-2 border-l border-slate-200 text-center">اتاق <?= htmlspecialchars($att['room_number']) ?> (<?= htmlspecialchars($att['floor']) ?>)</td>
                                 <td class="p-2 border-l border-slate-200 text-center font-bold">
                                     <?= htmlspecialchars($att['attendance_status']) ?>
@@ -6765,13 +7877,13 @@ foreach ($managers as $mRow) {
                             <h1 class="text-sm font-extrabold text-slate-900">گواهی حضور و کارنامه تردد سرشماری شبانه خوابگاه</h1>
                         </div>
                     </div>
-                    <span class="font-mono text-xs text-indigo-900 font-bold"><?= htmlspecialchars($attendance_date) ?></span>
+                    <span class="text-xs text-indigo-900 font-bold"><?= htmlspecialchars($attendance_date) ?></span>
                 </div>
 
                 <div class="grid grid-cols-2 gap-3 text-xs p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
                     <div>نام و نام خانوادگی: <strong id="indiv-name-val" class="text-slate-900"></strong></div>
-                    <div>شماره دانشجویی: <strong id="indiv-id-val" class="font-mono text-indigo-700"></strong></div>
-                    <div>کد ملی دانشجو: <strong id="indiv-nid-val" class="font-mono"></strong></div>
+                    <div>شماره دانشجویی: <strong id="indiv-id-val" class="text-indigo-700"></strong></div>
+                    <div>کد ملی دانشجو: <strong id="indiv-nid-val"></strong></div>
                     <div>اتاق و طبقه: <strong id="indiv-room-val"></strong></div>
                 </div>
 
@@ -6789,7 +7901,7 @@ foreach ($managers as $mRow) {
                 <div class="pt-6 flex justify-between text-xs text-center">
                     <div class="space-y-8">
                         <span class="block font-bold">مهر و امضای سرپرست خوابگاه:</span>
-                        <span class="block text-slate-500 font-mono">تاییدیه سرپرستی شب</span>
+                        <span class="block text-slate-500">تاییدیه سرپرستی شب</span>
                     </div>
                     <div class="space-y-8">
                         <span class="block font-bold">مدیر امور دانشجویی دانشگاه:</span>
@@ -6802,7 +7914,7 @@ foreach ($managers as $mRow) {
 
     <!-- ===================== MODAL: SUPERVISOR ID CARD ===================== -->
     <div id="supervisorCardModal" onclick="if(event.target === this) closeSupervisorCardModal()" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4 overflow-y-auto">
-        <div class="bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-white rounded-3xl p-6 sm:p-7 shadow-2xl border border-indigo-500/40 max-w-xl w-full relative my-8">
+        <div class="official-dark-card bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-white rounded-3xl p-6 sm:p-7 shadow-2xl border border-indigo-500/40 max-w-xl w-full relative my-8">
             <div class="flex items-center justify-between pb-4 border-b border-indigo-700/60">
                 <div class="flex items-center gap-3">
                     <div class="w-11 h-11 rounded-2xl bg-indigo-600 flex items-center justify-center font-bold text-white shadow-md">صمد</div>
@@ -6831,11 +7943,11 @@ foreach ($managers as $mRow) {
                     <div class="grid grid-cols-2 gap-3">
                         <div>
                             <span class="text-indigo-300 text-[11px] block">کد ملی (شناسه ورود):</span>
-                            <span id="sup-card-nid" class="font-mono text-sm font-bold text-amber-300 tracking-wider"></span>
+                            <span id="sup-card-nid" class="text-sm font-bold text-amber-300 tracking-wider"></span>
                         </div>
                         <div>
                             <span class="text-indigo-300 text-[11px] block">ساعات کاری شیفت:</span>
-                            <span id="sup-card-shift-hours" class="font-mono text-xs font-semibold text-slate-200">۲۲:۰۰ الی ۰۶:۰۰ (شبانه)</span>
+                            <span id="sup-card-shift-hours" class="text-xs font-semibold text-slate-200">۲۲:۰۰ الی ۰۶:۰۰ (شبانه)</span>
                         </div>
                     </div>
 
@@ -6847,7 +7959,7 @@ foreach ($managers as $mRow) {
             </div>
 
             <div class="mt-5 pt-3 border-t border-indigo-800/60 flex items-center justify-between text-xs no-print">
-                <span class="text-slate-400 text-[11px]">شناسه سرپرستی: <strong id="sup-card-id-code" class="text-amber-300 font-mono">SUP-405-OFFICIAL</strong></span>
+                <span class="text-slate-400 text-[11px]">شناسه سرپرستی: <strong id="sup-card-id-code" class="text-amber-300">SUP-405-OFFICIAL</strong></span>
                 <div class="flex gap-2">
                     <button type="button" onclick="window.print()" class="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer">
                         چاپ کارت 🖨
@@ -6886,7 +7998,7 @@ foreach ($managers as $mRow) {
                         🛏
                     </div>
                     <div>
-                        <h3 class="text-sm font-bold text-white">پرونده کامل اتاق <span id="rdm-room-no" class="text-emerald-400 font-mono"></span> (<span id="rdm-floor"></span>)</h3>
+                        <h3 class="text-sm font-bold text-white">پرونده کامل اتاق <span id="rdm-room-no" class="text-emerald-400"></span> (<span id="rdm-floor"></span>)</h3>
                         <p class="text-[11px] text-slate-400 mt-0.5">مشاهده عکس پرسنلی، مشخصات هویتی، استان محل سکونت و صدور کارت دانشجویی</p>
                     </div>
                 </div>
@@ -6894,7 +8006,7 @@ foreach ($managers as $mRow) {
             </div>
 
             <!-- Header Stats -->
-            <div class="grid grid-cols-3 gap-3 p-3 bg-slate-900 rounded-xl border border-slate-800 text-xs text-center font-mono">
+            <div class="grid grid-cols-3 gap-3 p-3 bg-slate-900 rounded-xl border border-slate-800 text-xs text-center">
                 <div>
                     <span class="text-slate-400 block text-[10px]">کل ظرفیت تخت</span>
                     <strong id="rdm-cap" class="text-white text-sm"></strong>
@@ -6941,7 +8053,7 @@ foreach ($managers as $mRow) {
             </div>
 
             <!-- Official University Card Template -->
-            <div class="bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 rounded-2xl p-5 border border-indigo-500/30 space-y-4 relative shadow-xl">
+            <div class="official-dark-card bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 rounded-2xl p-5 border border-indigo-500/30 space-y-4 relative shadow-xl">
                 <!-- Card Header -->
                 <div class="flex items-center justify-between border-b border-indigo-800/60 pb-3">
                     <div class="flex items-center gap-2.5">
@@ -6972,11 +8084,11 @@ foreach ($managers as $mRow) {
                         </div>
                         <div>
                             <span class="text-[10px] text-slate-400 block">شماره دانشجویی:</span>
-                            <strong id="sc-sid" class="font-mono text-indigo-300"></strong>
+                            <strong id="sc-sid" class="text-indigo-300"></strong>
                         </div>
                         <div>
                             <span class="text-[10px] text-slate-400 block">کد ملی:</span>
-                            <strong id="sc-nid" class="font-mono text-cyan-300"></strong>
+                            <strong id="sc-nid" class="text-cyan-300"></strong>
                         </div>
                         <div>
                             <span class="text-[10px] text-slate-400 block">رشته تحصیلی:</span>
@@ -7004,12 +8116,12 @@ foreach ($managers as $mRow) {
                 <!-- Card Footer Barcode & Stamp -->
                 <div class="pt-2 border-t border-indigo-900/60 flex items-center justify-between text-[10px] text-slate-400">
                     <div class="space-y-0.5">
-                        <div class="font-mono text-[9px] tracking-widest text-slate-400">||| | || |||| | ||| |||| |</div>
+                        <div class="text-[9px] tracking-widest text-slate-400">||| | || |||| | ||| |||| |</div>
                         <span>بارکد اختصاصی احراز هویت دانشگاه</span>
                     </div>
                     <div class="text-center">
                         <span class="text-emerald-400 font-bold block">مهر دیجیتال صمد</span>
-                        <span id="sc-stamp" class="text-[8px] text-slate-500 font-mono"></span>
+                        <span id="sc-stamp" class="text-[8px] text-slate-500"></span>
                     </div>
                 </div>
             </div>
@@ -7030,6 +8142,87 @@ foreach ($managers as $mRow) {
                 </button>
             </form>
             <?php endif; ?>
+        </div>
+    </div>
+
+    <!-- ===================== MODAL: STUDENT LOGIN RECOVERY & PRINT SLIP ===================== -->
+    <div id="studentRecoveryModal" onclick="if(event.target === this) closeStudentRecoveryModal()" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4 overflow-y-auto">
+        <div class="bg-[#1e293b] text-white rounded-2xl max-w-md w-full border border-amber-500/40 shadow-2xl p-6 space-y-4 text-xs my-8">
+            <div class="flex items-center justify-between border-b border-slate-700 pb-3">
+                <h3 class="text-sm font-bold text-white flex items-center gap-2">
+                    <span>🔑</span>
+                    <span>بازیابی و چاپ اطلاعات ورود دانشجو</span>
+                </h3>
+                <button type="button" onclick="closeStudentRecoveryModal()" class="text-slate-400 hover:text-white font-bold text-lg cursor-pointer">✕</button>
+            </div>
+
+            <div class="p-3.5 bg-slate-900/90 border border-slate-700 rounded-xl space-y-1.5">
+                <div class="flex justify-between items-center">
+                    <span class="text-slate-400">نام و نام خانوادگی:</span>
+                    <strong id="rec-std-name" class="text-white"></strong>
+                </div>
+                <div class="flex justify-between items-center">
+                    <span class="text-slate-400">شماره دانشجویی (نام کاربری):</span>
+                    <strong id="rec-std-id" class="text-indigo-300" dir="ltr"></strong>
+                </div>
+                <div class="flex justify-between items-center">
+                    <span class="text-slate-400">کد ملی (نام کاربری جایگزین):</span>
+                    <strong id="rec-std-nid" class="text-cyan-300" dir="ltr"></strong>
+                </div>
+                <div class="flex justify-between items-center">
+                    <span class="text-slate-400">اتاق و طبقه اسکان:</span>
+                    <strong id="rec-std-room" class="text-emerald-300"></strong>
+                </div>
+            </div>
+
+            <div id="rec-step-confirm" class="space-y-4">
+                <div class="p-3 bg-amber-500/15 border border-amber-500/40 rounded-xl text-amber-200 leading-relaxed">
+                    <strong>توجه امنیتی:</strong> رمز عبور قبلی دانشجو به صورت یک‌طرفه رمزنگاری شده است. با تایید این مرحله، یک <strong>کلمه عبور موقت جدید و امن</strong> صادر شده، جایگزین رمز قبلی می‌شود و برگه رسمی ورود برای تحویل حضوری آماده چاپ می‌گردد.
+                </div>
+                <div id="rec-error-box" class="hidden p-3 bg-rose-500/20 border border-rose-500/40 rounded-xl text-rose-200"></div>
+                <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-700">
+                    <button type="button" id="rec-issue-btn" onclick="issueStudentRecoveryCredentials()" class="px-4 py-2.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold rounded-xl text-xs transition-all cursor-pointer flex items-center gap-1.5">
+                        <span>🔑 صدور رمز جدید و آماده چاپ</span>
+                    </button>
+                    <button type="button" onclick="closeStudentRecoveryModal()" class="px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs cursor-pointer">
+                        انصراف
+                    </button>
+                </div>
+            </div>
+
+            <div id="rec-step-ready" class="hidden space-y-4">
+                <div class="p-4 bg-emerald-500/15 border border-emerald-500/40 rounded-2xl space-y-2.5">
+                    <div class="text-emerald-300 font-bold flex items-center gap-1.5">
+                        <span>✓</span>
+                        <span>کلمه عبور جدید صادر و در سامانه فعال شد</span>
+                    </div>
+                    <div class="p-3 bg-slate-950/90 border border-slate-700 rounded-xl space-y-2">
+                        <div class="flex justify-between items-center">
+                            <span class="text-slate-400">نام کاربری اصلی:</span>
+                            <strong id="rec-issued-username" class="text-sm text-indigo-300 select-all" dir="ltr"></strong>
+                        </div>
+                        <div class="flex justify-between items-center">
+                            <span class="text-slate-400">نام کاربری جایگزین (کد ملی):</span>
+                            <strong id="rec-issued-nid" class="text-xs text-cyan-300 select-all" dir="ltr"></strong>
+                        </div>
+                        <div class="flex justify-between items-center pt-1.5 border-t border-slate-800">
+                            <span class="text-slate-300 font-bold">کلمه عبور جدید (موقت):</span>
+                            <strong id="rec-issued-password" class="text-base font-black text-emerald-300 tracking-wider select-all" dir="ltr"></strong>
+                        </div>
+                    </div>
+                    <p class="text-[11px] text-slate-300 leading-relaxed">
+                        به دانشجو یادآوری کنید پس از ورود با این مشخصات، از بخش پروفایل در میزکار خود کلمه عبور را تغییر دهد.
+                    </p>
+                </div>
+                <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-700">
+                    <button type="button" onclick="printStudentRecoverySlip()" class="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs transition-all cursor-pointer flex items-center gap-1.5">
+                        <span>🖨 چاپ برگه اطلاعات ورود (A4)</span>
+                    </button>
+                    <button type="button" onclick="closeStudentRecoveryModal()" class="px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs cursor-pointer">
+                        بستن
+                    </button>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -7074,7 +8267,7 @@ foreach ($managers as $mRow) {
                         <button type="button" onclick="setGuestReqDays(14)" class="px-2.5 py-1 bg-slate-900 hover:bg-emerald-600 border border-slate-700 text-white rounded-lg text-[11px] font-bold cursor-pointer">۱۴ روز</button>
                         <button type="button" onclick="setGuestReqDays(30)" class="px-2.5 py-1 bg-slate-900 hover:bg-emerald-600 border border-slate-700 text-white rounded-lg text-[11px] font-bold cursor-pointer">۳۰ روز</button>
                     </div>
-                    <input type="number" name="approved_days" id="grm-approved-days" value="7" min="1" max="180" required oninput="updateGuestReqEndPreview()" class="w-32 px-3 py-1.5 bg-slate-900 border border-emerald-500/50 text-white font-mono font-bold text-center rounded-xl outline-none">
+                    <input type="number" name="approved_days" id="grm-approved-days" value="7" min="1" max="180" required oninput="updateGuestReqEndPreview()" class="w-32 px-3 py-1.5 bg-slate-900 border border-emerald-500/50 text-white font-bold text-center rounded-xl outline-none">
                     <span class="text-slate-400 mr-2">روز اقامت</span>
                 </div>
 
@@ -7086,7 +8279,7 @@ foreach ($managers as $mRow) {
                 <div>
                     <label class="block text-slate-300 font-bold mb-1">تاریخ شروع اقامت (شمسی) *:</label>
                     <div class="grid grid-cols-3 gap-2">
-                        <select id="grm_start_day" name="guest_req_start_day" onchange="updateGuestReqEndPreview()" class="px-2.5 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl font-mono text-xs">
+                        <select id="grm_start_day" name="guest_req_start_day" onchange="updateGuestReqEndPreview()" class="px-2.5 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl text-xs">
                             <?php for ($d = 1; $d <= 31; $d++): ?>
                                 <option value="<?= sprintf('%02d', $d) ?>" <?= $d === $gReqJd ? 'selected' : '' ?>><?= $d ?></option>
                             <?php endfor; ?>
@@ -7104,7 +8297,7 @@ foreach ($managers as $mRow) {
                                 <option value="<?= sprintf('%02d', $mIdx) ?>" <?= $mIdx === $gReqJm ? 'selected' : '' ?>><?= $mLbl ?></option>
                             <?php endforeach; ?>
                         </select>
-                        <select id="grm_start_year" name="guest_req_start_year" onchange="updateGuestReqEndPreview()" class="px-2.5 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl font-mono text-xs">
+                        <select id="grm_start_year" name="guest_req_start_year" onchange="updateGuestReqEndPreview()" class="px-2.5 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl text-xs">
                             <?php for ($yOpt = max(1402, $gReqJy - 1); $yOpt <= max(1408, $gReqJy + 2); $yOpt++): ?>
                                 <option value="<?= $yOpt ?>" <?= $yOpt === $gReqJy ? 'selected' : '' ?>><?= toPersianDigits((string)$yOpt) ?></option>
                             <?php endfor; ?>
@@ -7112,7 +8305,7 @@ foreach ($managers as $mRow) {
                     </div>
                     <div class="mt-2 p-2.5 bg-emerald-950/40 border border-emerald-500/30 rounded-xl flex items-center justify-between text-[11px]">
                         <span class="text-slate-300">تاریخ پایان پیش‌بینی‌شده:</span>
-                        <strong id="grm-end-date-preview" class="font-mono text-emerald-300"><?= toPersianDigits($gReqEndStr) ?></strong>
+                        <strong id="grm-end-date-preview" class="text-emerald-300"><?= toPersianDigits($gReqEndStr) ?></strong>
                     </div>
                 </div>
 
@@ -7211,7 +8404,7 @@ foreach ($managers as $mRow) {
             <div class="flex items-center justify-between border-b border-slate-700 pb-3">
                 <div class="flex items-center gap-2">
                     <span class="text-amber-400 text-lg">🛋</span>
-                    <h3 class="text-sm font-bold text-white">تکمیل و ویرایش شناسنامه امکانات اتاق <span id="fac-modal-room-title" class="text-amber-400 font-mono"></span></h3>
+                    <h3 class="text-sm font-bold text-white">تکمیل و ویرایش شناسنامه امکانات اتاق <span id="fac-modal-room-title" class="text-amber-400"></span></h3>
                 </div>
                 <button type="button" onclick="closeFacilitiesModal()" class="text-slate-400 hover:text-white font-bold cursor-pointer">✕</button>
             </div>
@@ -7327,7 +8520,7 @@ foreach ($managers as $mRow) {
             <!-- Reported Issue Summary Card -->
             <div class="p-3 bg-slate-900/80 rounded-xl border border-slate-800 space-y-1.5 text-xs">
                 <div class="flex justify-between items-center">
-                    <span class="text-slate-400">کد گزارش: <strong id="mrm-id" class="text-indigo-400 font-mono"></strong></span>
+                    <span class="text-slate-400">کد گزارش: <strong id="mrm-id" class="text-indigo-400"></strong></span>
                     <span id="mrm-urgency" class="px-2 py-0.5 rounded text-[10px] font-bold"></span>
                 </div>
                 <div>محل خرابی: <strong id="mrm-room" class="text-white"></strong></div>
@@ -7354,11 +8547,11 @@ foreach ($managers as $mRow) {
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                         <label class="block text-slate-300 font-semibold mb-1">مبلغ فاکتور / هزینه پرداختی (ریال) *</label>
-                        <input type="number" name="cost_rials" id="mrm-cost" placeholder="مثال: 4500000" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl font-mono focus:border-emerald-500 outline-none">
+                        <input type="number" name="cost_rials" id="mrm-cost" placeholder="مثال: 4500000" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl focus:border-emerald-500 outline-none">
                     </div>
                     <div>
                         <label class="block text-slate-300 font-semibold mb-1">شماره فاکتور / رسید خرید:</label>
-                        <input type="text" name="invoice_number" id="mrm-inv-num" placeholder="مثال: فک-۱۴۰۴-۰۸۹" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl font-mono focus:border-emerald-500 outline-none">
+                        <input type="text" name="invoice_number" id="mrm-inv-num" placeholder="مثال: فک-۱۴۰۴-۰۸۹" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl focus:border-emerald-500 outline-none">
                     </div>
                 </div>
 
@@ -7413,7 +8606,7 @@ foreach ($managers as $mRow) {
                             <div class="text-[10px] text-slate-600">فاکتور تسویه و هزینه خدمات رفاهی دانشجویی</div>
                         </div>
                     </div>
-                    <div class="text-left font-mono text-[11px] text-slate-700 space-y-0.5">
+                    <div class="text-left text-[11px] text-slate-700 space-y-0.5">
                         <div>شماره فاکتور: <strong id="sim-inv-num" class="text-indigo-900 font-black"></strong></div>
                         <div>کد رهگیری: <span id="sim-code"></span></div>
                         <div>تاریخ اقدام: <span id="sim-date"></span></div>
@@ -7445,7 +8638,7 @@ foreach ($managers as $mRow) {
                         <span class="text-[10px] text-indigo-700">تایید شده توسط مدیریت امور رفاهی و دانشجویی</span>
                     </div>
                     <div class="text-left">
-                        <span id="sim-cost" class="text-base font-black text-indigo-950 font-mono"></span>
+                        <span id="sim-cost" class="text-base font-black text-indigo-950"></span>
                         <span class="text-[10px] text-indigo-800 block">ریال</span>
                     </div>
                 </div>
@@ -7503,7 +8696,7 @@ foreach ($managers as $mRow) {
                         <h3 class="text-xs font-bold text-slate-700">معاونت دانشجویی و فرهنگی | مدیریت امور خوابگاه‌ها</h3>
                     </div>
                 </div>
-                <div class="text-left text-xs font-mono space-y-1">
+                <div class="text-left text-xs space-y-1">
                     <div>تاریخ گزارش: <strong><?= date('Y/m/d') ?></strong></div>
                     <div>شماره سند: <strong>FAK-<?= date('Ymd') ?>-01</strong></div>
                     <div>پیوست: <strong>فاکتورهای رسمی</strong></div>
@@ -7523,26 +8716,26 @@ foreach ($managers as $mRow) {
                         <th class="p-2 border-l border-slate-300">شرح عیب و قطعه</th>
                         <th class="p-2 border-l border-slate-300">نوع اقدام</th>
                         <th class="p-2 border-l border-slate-300">فروشگاه / پیمانکار</th>
-                        <th class="p-2 border-l border-slate-300 font-mono">شماره فاکتور</th>
-                        <th class="p-2 font-mono text-left">مبلغ (ریال)</th>
+                        <th class="p-2 border-l border-slate-300">شماره فاکتور</th>
+                        <th class="p-2 text-left">مبلغ (ریال)</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-200">
                     <?php $mIdx = 1; ?>
                     <?php foreach ($maintenanceReports as $mr): ?>
                         <tr>
-                            <td class="p-2 border-l border-slate-300 text-center font-mono"><?= $mIdx++ ?></td>
-                            <td class="p-2 border-l border-slate-300 font-bold font-mono">اتاق <?= htmlspecialchars($mr['room_number']) ?> (<?= htmlspecialchars($mr['floor'] ?? '') ?>)</td>
+                            <td class="p-2 border-l border-slate-300 text-center"><?= $mIdx++ ?></td>
+                            <td class="p-2 border-l border-slate-300 font-bold">اتاق <?= htmlspecialchars($mr['room_number']) ?> (<?= htmlspecialchars($mr['floor'] ?? '') ?>)</td>
                             <td class="p-2 border-l border-slate-300"><?= htmlspecialchars($mr['equipment_name'] ?? $mr['item_name'] ?? 'تجهیز خوابگاه') ?></td>
                             <td class="p-2 border-l border-slate-300"><?= ($mr['resolution_action'] ?? $mr['action_taken'] ?? '') === 'replacement' || str_contains($mr['resolution_action'] ?? '', 'خرید') ? 'خرید و جایگزینی نو' : 'تعمیر و سرویس قطعه' ?></td>
                             <td class="p-2 border-l border-slate-300"><?= htmlspecialchars($mr['contractor_or_store_name'] ?? '-') ?></td>
-                            <td class="p-2 border-l border-slate-300 font-mono"><?= htmlspecialchars($mr['invoice_number'] ?? '-') ?></td>
-                            <td class="p-2 font-mono font-bold text-left"><?= number_format($mr['cost_rials'] ?? $mr['resolution_cost'] ?? 0) ?></td>
+                            <td class="p-2 border-l border-slate-300"><?= htmlspecialchars($mr['invoice_number'] ?? '-') ?></td>
+                            <td class="p-2 font-bold text-left"><?= number_format($mr['cost_rials'] ?? $mr['resolution_cost'] ?? 0) ?></td>
                         </tr>
                     <?php endforeach; ?>
                     <tr class="bg-slate-100 font-black">
                         <td colspan="6" class="p-3 border-l border-slate-300 text-left">مجموع کل هزینه‌های فاکتور شده مصوب:</td>
-                        <td class="p-3 font-mono text-left text-sm text-indigo-900"><?= number_format($totalMaintenanceCost) ?> ریال</td>
+                        <td class="p-3 text-left text-sm text-indigo-900"><?= number_format($totalMaintenanceCost) ?> ریال</td>
                     </tr>
                 </tbody>
             </table>
@@ -7594,7 +8787,7 @@ foreach ($managers as $mRow) {
                         <h3 class="text-xs font-bold text-slate-700">معاونت دانشجویی | اداره کل امور بهداشت و نظارت خوابگاهی</h3>
                     </div>
                 </div>
-                <div class="text-left text-xs font-mono space-y-1">
+                <div class="text-left text-xs space-y-1">
                     <div>تاریخ صدور: <strong><?= date('Y/m/d') ?></strong></div>
                     <div>کد ارزیابی: <strong>SAN-<?= date('Ymd') ?></strong></div>
                     <div>دوره: <strong>ارزیابی مستمر شبانه</strong></div>
@@ -7613,9 +8806,9 @@ foreach ($managers as $mRow) {
                         <th class="p-2 border-l border-slate-300 text-center">رتبه</th>
                         <th class="p-2 border-l border-slate-300">شماره اتاق</th>
                         <th class="p-2 border-l border-slate-300">طبقه</th>
-                        <th class="p-2 border-l border-slate-300 font-mono text-center">میانگین امتیاز</th>
+                        <th class="p-2 border-l border-slate-300 text-center">میانگین امتیاز</th>
                         <th class="p-2 border-l border-slate-300 text-center">شاخص ستاره‌ای</th>
-                        <th class="p-2 border-l border-slate-300 font-mono text-center">تعداد بازرسی</th>
+                        <th class="p-2 border-l border-slate-300 text-center">تعداد بازرسی</th>
                         <th class="p-2 text-center">وضعیت کیفی بهداشت</th>
                     </tr>
                 </thead>
@@ -7623,14 +8816,14 @@ foreach ($managers as $mRow) {
                     <?php $cIdx = 1; ?>
                     <?php foreach ($roomRankings as $rk): ?>
                         <tr>
-                            <td class="p-2 border-l border-slate-300 text-center font-mono font-bold"><?= $cIdx++ ?></td>
-                            <td class="p-2 border-l border-slate-300 font-bold font-mono">اتاق <?= htmlspecialchars($rk['room_number']) ?></td>
+                            <td class="p-2 border-l border-slate-300 text-center font-bold"><?= $cIdx++ ?></td>
+                            <td class="p-2 border-l border-slate-300 font-bold">اتاق <?= htmlspecialchars($rk['room_number']) ?></td>
                             <td class="p-2 border-l border-slate-300"><?= htmlspecialchars($rk['floor']) ?></td>
-                            <td class="p-2 border-l border-slate-300 font-mono font-bold text-center"><?= $rk['avg_score'] ?></td>
+                            <td class="p-2 border-l border-slate-300 font-bold text-center"><?= $rk['avg_score'] ?></td>
                             <td class="p-2 border-l border-slate-300 text-center">
                                 <?= str_repeat('⭐', max(1, min(4, round($rk['avg_score'])))) ?>
                             </td>
-                            <td class="p-2 border-l border-slate-300 font-mono text-center"><?= $rk['inspections_count'] ?> نوبت</td>
+                            <td class="p-2 border-l border-slate-300 text-center"><?= $rk['inspections_count'] ?> نوبت</td>
                             <td class="p-2 text-center font-bold">
                                 <?php if ($rk['avg_score'] >= 3.5): ?>
                                     <span class="text-emerald-700">اتاق نمونه و ممتاز 🏆</span>
@@ -7661,41 +8854,70 @@ foreach ($managers as $mRow) {
         </div>
     </div>
 
-    <!-- ===================== MODAL: CREATE TARGETED FESTIVAL CALL ===================== -->
+    <!-- ===================== MODAL: CREATE TARGETED FESTIVAL CALL / EVENT / CALENDAR / ACHIEVEMENT ===================== -->
+    <?php
+    list($mCallStartJy, $mCallStartJm, $mCallStartJd) = gregorian_to_jalali(intval(date('Y')), intval(date('n')), intval(date('j')));
+    $mCallEndTs = strtotime('+14 days');
+    list($mCallEndJy, $mCallEndJm, $mCallEndJd) = gregorian_to_jalali(intval(date('Y', $mCallEndTs)), intval(date('n', $mCallEndTs)), intval(date('j', $mCallEndTs)));
+    $mCallStartStr = sprintf('%04d/%02d/%02d', $mCallStartJy, $mCallStartJm, $mCallStartJd);
+    $mCallEndStr = sprintf('%04d/%02d/%02d', $mCallEndJy, $mCallEndJm, $mCallEndJd);
+    $jalaliMonthOptions = [
+        1 => 'فروردین (۰۱)', 2 => 'اردیبهشت (۰۲)', 3 => 'خرداد (۰۳)',
+        4 => 'تیر (۰۴)', 5 => 'مرداد (۰۵)', 6 => 'شهریور (۰۶)',
+        7 => 'مهر (۰۷)', 8 => 'آبان (۰۸)', 9 => 'آذر (۰۹)',
+        10 => 'دی (۱۰)', 11 => 'بهمن (۱۱)', 12 => 'اسفند (۱۲)',
+    ];
+    ?>
     <div id="createFestivalCallModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-3 sm:p-4 overflow-y-auto">
         <div class="bg-[#1e293b] rounded-2xl max-w-xl w-full border border-slate-700 shadow-2xl flex flex-col max-h-[92vh] my-auto text-xs overflow-hidden">
             <!-- Modal Header (Fixed) -->
             <div class="flex items-center justify-between border-b border-slate-700/80 px-5 py-3.5 bg-slate-900/70 shrink-0">
                 <div class="flex items-center gap-2">
-                    <span class="text-yellow-400 text-lg">📢</span>
-                    <h3 class="text-sm font-bold text-white">صدور فراخوان هدفمند جدید برای دانشجویان</h3>
+                    <span id="modal-call-header-icon" class="text-yellow-400 text-lg">📢</span>
+                    <h3 id="modal-call-header-title" class="text-sm font-bold text-white">صدور فراخوان هوشمند یا ثبت محتوای لندینگ</h3>
                 </div>
                 <button type="button" onclick="closeCreateCallModal()" class="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center font-bold cursor-pointer transition-colors" title="بستن">✕</button>
             </div>
 
             <!-- Modal Form with Scrollable Body -->
-            <form method="POST" class="flex flex-col flex-1 min-h-0 overflow-hidden">
-                <input type="hidden" name="action_create_festival_call" value="1">
+            <form method="POST" id="festivalCallModalForm" class="flex flex-col flex-1 min-h-0 overflow-hidden">
+                <input type="hidden" name="action_create_festival_call" id="call-form-action-inp" value="1">
+                <input type="hidden" name="call_id" id="call-edit-id-inp" value="">
+                <input type="hidden" name="call_entry_type" id="call-entry-type-input" value="call">
 
                 <div class="p-5 space-y-3.5 overflow-y-auto flex-1">
-                    <!-- عنوان فراخوان و الگوهای آماده -->
+                    <!-- نوع کلی انتشار -->
+                    <div class="p-3 bg-slate-900/90 rounded-xl border border-slate-700/80 space-y-2">
+                        <label class="block text-slate-200 font-bold text-xs">نوع کلی انتشار در سامانه و صفحه لندینگ *</label>
+                        <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                            <button type="button" onclick="setCallEntryType('call', this)" data-entry="call" class="call-entry-type-btn px-2.5 py-2 rounded-xl font-bold bg-indigo-600 text-white border border-indigo-500/40 text-center cursor-pointer transition-all">📢 فراخوان</button>
+                            <button type="button" onclick="setCallEntryType('event', this)" data-entry="event" class="call-entry-type-btn px-2.5 py-2 rounded-xl bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 text-center cursor-pointer transition-all">🗓️ رویداد پیش‌رو</button>
+                            <button type="button" onclick="setCallEntryType('calendar', this)" data-entry="calendar" class="call-entry-type-btn px-2.5 py-2 rounded-xl bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 text-center cursor-pointer transition-all">📅 تقویم آموزشی</button>
+                            <button type="button" onclick="setCallEntryType('achievement', this)" data-entry="achievement" class="call-entry-type-btn px-2.5 py-2 rounded-xl bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 text-center cursor-pointer transition-all">🏆 دستاورد</button>
+                        </div>
+                        <p id="call-entry-type-hint" class="text-[10px] text-indigo-300">حالت عادی: هم در تابلو اعلانات لندینگ نمایش داده می‌شود و هم در پنل دانشجویان هدف ارسال می‌گردد.</p>
+                    </div>
+
+                    <!-- عنوان و الگوهای آماده -->
                     <div>
                         <div class="flex items-center justify-between mb-1 flex-wrap gap-1">
-                            <label class="block text-slate-300 font-semibold">عنوان فراخوان یا رویداد *</label>
+                            <label id="call-title-label" class="block text-slate-300 font-semibold">عنوان فراخوان یا رویداد *</label>
                             <div class="flex items-center gap-1 flex-wrap">
                                 <span class="text-[10px] text-slate-400">الگوهای آماده:</span>
-                                <button type="button" onclick="setCallPreset('المپیاد ورزشی فوتبال پردیس', 'sports', 'فوتبال', 'از کلیه دانشجویان عضو تیم فوتبال جهت تمرین انتخابی دعوت به عمل می‌آید.')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-yellow-500 hover:text-slate-950 text-slate-300 text-[10px] transition-colors cursor-pointer">⚽ فوتبال</button>
-                                <button type="button" onclick="setCallPreset('مسابقات کشوری رباتیک و هوش مصنوعی', 'robotics', '', 'ثبت‌نام تیم‌های ربات‌های امدادگر و پرنده هوشمند دانشگاه.')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-yellow-500 hover:text-slate-950 text-slate-300 text-[10px] transition-colors cursor-pointer">🤖 رباتیک</button>
-                                <button type="button" onclick="setCallPreset('سی‌امین جشنواره سراسری قرآن و عترت', 'religious', '', 'مسابقات حفظ، قرائت، تواشیح و مقاله‌نویسی قرآنی دانشگاهیان.')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-yellow-500 hover:text-slate-950 text-slate-300 text-[10px] transition-colors cursor-pointer">📖 قرآن</button>
+                                <button type="button" onclick="setCallPreset('المپیاد ورزشی فوتبال پردیس', 'sports', 'فوتبال', 'از کلیه دانشجویان عضو تیم فوتبال جهت تمرین انتخابی دعوت به عمل می‌آید.', 'call')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-yellow-500 hover:text-slate-950 text-slate-300 text-[10px] transition-colors cursor-pointer">⚽ فوتبال</button>
+                                <button type="button" onclick="setCallPreset('مسابقات کشوری رباتیک و هوش مصنوعی', 'robotics', '', 'ثبت‌نام تیم‌های ربات‌های امدادگر و پرنده هوشمند دانشگاه.', 'call')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-yellow-500 hover:text-slate-950 text-slate-300 text-[10px] transition-colors cursor-pointer">🤖 رباتیک</button>
+                                <button type="button" onclick="setCallPreset('همایش تخصصی فناوری اطلاعات و مهارت', 'technical', '', 'نشست تخصصی با حضور اساتید و کارآفرینان حوزه فناوری اطلاعات.', 'event', 'ساعت ۱۰:۰۰ الی ۱۲:۳۰ - آمفی‌تئاتر مرکزی پردیس')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-cyan-500 hover:text-white text-slate-300 text-[10px] transition-colors cursor-pointer">🗓️ رویداد</button>
+                                <button type="button" onclick="setCallPreset('شروع حذف و اضافه نیم‌سال تحصیلی', 'general', '', 'ثبت درخواست‌های حذف و اضافه از طریق سامانه آموزشی دانشگاه انجام می‌گیرد.', 'calendar')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-amber-600 hover:text-white text-slate-300 text-[10px] transition-colors cursor-pointer">📅 تقویم</button>
+                                <button type="button" onclick="setCallPreset('کسب رتبه برتر مسابقات ملی مهارت', 'skillBased', '', 'تیم منتخب دانشجویی واحد نیشابور موفق به کسب نشان طلا در مرحله کشوری شد.', 'achievement', '', 'رباتیک و مکاترونیک')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-amber-600 hover:text-white text-slate-300 text-[10px] transition-colors cursor-pointer">🏆 دستاورد</button>
                             </div>
                         </div>
                         <input type="text" name="call_title" id="call-title-inp" required placeholder="مثال: فراخوان عضویت در تیم فوتسال دانشگاه" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl focus:border-yellow-500 outline-none font-bold">
                     </div>
 
-                    <!-- دسته‌بندی و تیم هدف (در یک سطر دو ستونه) -->
+                    <!-- دسته‌بندی و فیلد تیم ورزشی -->
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
-                            <label class="block text-slate-300 font-semibold mb-1">دسته‌بندی رویداد *</label>
+                            <label class="block text-slate-300 font-semibold mb-1">دسته‌بندی موضوعی *</label>
                             <select name="call_category" id="call-category-select" onchange="toggleSportsTarget(this.value)" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl">
                                 <option value="sports">جشنواره‌های ورزشی و مسابقات پردیس ⚽</option>
                                 <option value="technical">جشنواره‌ها و المپیادهای فنی و اختراعات ⚙️</option>
@@ -7703,13 +8925,13 @@ foreach ($managers as $mRow) {
                                 <option value="cultural">جشنواره فرهنگی، ادبی و هنری 🎨</option>
                                 <option value="religious">مسابقات و جشنواره‌های مذهبی و قرآنی 📖</option>
                                 <option value="skillBased">جشنواره ملی مهارت و کارآفرینی 🛠️</option>
-                                <option value="general">فراخوان عمومی پردیس 📢</option>
+                                <option value="general">عمومی پردیس و آموزشی 📢</option>
                             </select>
                         </div>
 
                         <div id="call-sports-target-box">
                             <label class="block text-slate-300 font-semibold mb-1">تیم ورزشی هدف دانشگاه:</label>
-                            <select name="target_sports_team" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl">
+                            <select name="target_sports_team" id="call-target-team-select" class="w-full px-3 py-2 bg-slate-900 border border-slate-700 text-white rounded-xl">
                                 <option value="">همه رشته‌های ورزشی</option>
                                 <option value="فوتبال">فوتبال چمنی</option>
                                 <option value="فوتسال">فوتسال سالنی</option>
@@ -7723,111 +8945,83 @@ foreach ($managers as $mRow) {
                                 <option value="تکواندو">تکواندو و رزمی</option>
                             </select>
                         </div>
+
+                        <div id="call-event-location-box" class="hidden">
+                            <label class="block text-cyan-300 font-semibold mb-1">ساعت و مکان برگزاری رویداد (اختیاری):</label>
+                            <input type="text" name="event_location" id="call-event-location-inp" placeholder="مثال: ساعت ۱۰:۰۰ - سالن همایش‌های پردیس" class="w-full px-3 py-2 bg-slate-900 border border-cyan-500/40 text-white rounded-xl focus:border-cyan-500 outline-none">
+                        </div>
                     </div>
 
-                    <!-- بخش بازه زمانی فراخوان با دیت‌پیکرهای ۳ انتخابی (قرارگیری زیر هم) -->
+                    <!-- بخش تاریخ‌ها با دیت‌پیکرهای ۳ انتخابی -->
                     <div class="p-3.5 bg-slate-900/90 rounded-2xl border border-indigo-500/40 space-y-2.5 shadow-inner">
-                        <!-- دیت‌پیکرهای شروع و پایان به صورت کاملاً زیر هم -->
                         <div class="space-y-2">
-                            <!-- ۱. انتخاب تاریخ شروع فراخوان -->
-                            <div class="p-2.5 bg-slate-950/70 rounded-xl border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                                <label class="text-indigo-300 font-bold text-xs flex items-center gap-1.5 shrink-0 sm:w-36">
+                            <!-- ۱. انتخاب تاریخ شروع / تاریخ ثبت تک‌تاریخی -->
+                            <div id="call-start-date-row" class="p-2.5 bg-slate-950/70 rounded-xl border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                <label class="text-indigo-300 font-bold text-xs flex items-center gap-1.5 shrink-0 sm:w-40">
                                     <span>📅</span>
-                                    <span>تاریخ شروع فراخوان *:</span>
+                                    <span id="call-start-date-label">تاریخ شروع *:</span>
                                 </label>
                                 <div class="grid grid-cols-3 gap-1.5 flex-1">
-                                    <!-- روز شروع -->
                                     <div>
-                                        <select id="call_start_day" name="call_start_day" onchange="updateCallDatesPreview()" class="w-full px-2 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-mono font-bold focus:border-indigo-400 outline-none cursor-pointer">
+                                        <select id="call_start_day" name="call_start_day" onchange="updateCallDatesPreview()" class="w-full px-2 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-bold focus:border-indigo-400 outline-none cursor-pointer">
                                             <?php for ($d = 1; $d <= 31; $d++): ?>
-                                                <option value="<?= sprintf('%02d', $d) ?>" <?= $d === 25 ? 'selected' : '' ?>>روز <?= $d ?></option>
+                                                <option value="<?= sprintf('%02d', $d) ?>" <?= $d === intval($mCallStartJd) ? 'selected' : '' ?>>روز <?= $d ?></option>
                                             <?php endfor; ?>
                                         </select>
                                     </div>
-                                    <!-- ماه شروع -->
                                     <div>
                                         <select id="call_start_month" name="call_start_month" onchange="updateCallDatesPreview()" class="w-full px-1.5 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-bold focus:border-indigo-400 outline-none cursor-pointer">
-                                            <option value="01">فروردین (۰۱)</option>
-                                            <option value="02">اردیبهشت (۰۲)</option>
-                                            <option value="03">خرداد (۰۳)</option>
-                                            <option value="04">تیر (۰۴)</option>
-                                            <option value="05">مرداد (۰۵)</option>
-                                            <option value="06">شهریور (۰۶)</option>
-                                            <option value="07" selected>مهر (۰۷)</option>
-                                            <option value="08">آبان (۰۸)</option>
-                                            <option value="09">آذر (۰۹)</option>
-                                            <option value="10">دی (۱۰)</option>
-                                            <option value="11">بهمن (۱۱)</option>
-                                            <option value="12">اسفند (۱۲)</option>
+                                            <?php foreach ($jalaliMonthOptions as $mVal => $mText): ?>
+                                                <option value="<?= sprintf('%02d', $mVal) ?>" <?= $mVal === intval($mCallStartJm) ? 'selected' : '' ?>><?= $mText ?></option>
+                                            <?php endforeach; ?>
                                         </select>
                                     </div>
-                                    <!-- سال شروع -->
                                     <div>
-                                        <select id="call_start_year" name="call_start_year" onchange="updateCallDatesPreview()" class="w-full px-2 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-mono font-bold focus:border-indigo-400 outline-none cursor-pointer">
-                                            <option value="1402">۱۴۰۲</option>
-                                            <option value="1403">۱۴۰۳</option>
-                                            <option value="1404">۱۴۰۴</option>
-                                            <option value="1405" selected>۱۴۰۵</option>
-                                            <option value="1406">۱۴۰۶</option>
-                                            <option value="1407">۱۴۰۷</option>
-                                            <option value="1408">۱۴۰۸</option>
-                                        </select>
-                                    </div>
-                                </div>
-                                <input type="hidden" name="start_date" id="call-start-date" value="1405/07/25">
-                            </div>
-
-                            <!-- ۲. انتخاب تاریخ و مهلت پایان فراخوان (زیر هم) -->
-                            <div class="p-2.5 bg-slate-950/70 rounded-xl border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                                <label class="text-indigo-300 font-bold text-xs flex items-center gap-1.5 shrink-0 sm:w-36">
-                                    <span>⏰</span>
-                                    <span>مهلت پایان فراخوان *:</span>
-                                </label>
-                                <div class="grid grid-cols-3 gap-1.5 flex-1">
-                                    <!-- روز پایان -->
-                                    <div>
-                                        <select id="call_deadline_day" name="call_deadline_day" onchange="updateCallDatesPreview()" class="w-full px-2 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-mono font-bold focus:border-indigo-400 outline-none cursor-pointer">
-                                            <?php for ($d = 1; $d <= 31; $d++): ?>
-                                                <option value="<?= sprintf('%02d', $d) ?>" <?= $d === 10 ? 'selected' : '' ?>>روز <?= $d ?></option>
+                                        <select id="call_start_year" name="call_start_year" onchange="updateCallDatesPreview()" class="w-full px-2 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-bold focus:border-indigo-400 outline-none cursor-pointer">
+                                            <?php for ($yOpt = 1402; $yOpt <= 1408; $yOpt++): ?>
+                                                <option value="<?= $yOpt ?>" <?= $yOpt === intval($mCallStartJy) ? 'selected' : '' ?>><?= $yOpt ?></option>
                                             <?php endfor; ?>
                                         </select>
                                     </div>
-                                    <!-- ماه پایان -->
+                                </div>
+                                <input type="hidden" name="start_date" id="call-start-date" value="<?= htmlspecialchars($mCallStartStr) ?>">
+                            </div>
+
+                            <!-- ۲. انتخاب تاریخ پایان / مهلت (برای فراخوان و رویداد) -->
+                            <div id="call-deadline-date-row" class="p-2.5 bg-slate-950/70 rounded-xl border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                <label class="text-indigo-300 font-bold text-xs flex items-center gap-1.5 shrink-0 sm:w-40">
+                                    <span>⏰</span>
+                                    <span id="call-deadline-date-label">تاریخ پایان / مهلت *:</span>
+                                </label>
+                                <div class="grid grid-cols-3 gap-1.5 flex-1">
                                     <div>
-                                        <select id="call_deadline_month" name="call_deadline_month" onchange="updateCallDatesPreview()" class="w-full px-1.5 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-bold focus:border-indigo-400 outline-none cursor-pointer">
-                                            <option value="01">فروردین (۰۱)</option>
-                                            <option value="02">اردیبهشت (۰۲)</option>
-                                            <option value="03">خرداد (۰۳)</option>
-                                            <option value="04">تیر (۰۴)</option>
-                                            <option value="05">مرداد (۰۵)</option>
-                                            <option value="06">شهریور (۰۶)</option>
-                                            <option value="07">مهر (۰۷)</option>
-                                            <option value="08" selected>آبان (۰۸)</option>
-                                            <option value="09">آذر (۰۹)</option>
-                                            <option value="10">دی (۱۰)</option>
-                                            <option value="11">بهمن (۱۱)</option>
-                                            <option value="12">اسفند (۱۲)</option>
+                                        <select id="call_deadline_day" name="call_deadline_day" onchange="updateCallDatesPreview()" class="w-full px-2 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-bold focus:border-indigo-400 outline-none cursor-pointer">
+                                            <?php for ($d = 1; $d <= 31; $d++): ?>
+                                                <option value="<?= sprintf('%02d', $d) ?>" <?= $d === intval($mCallEndJd) ? 'selected' : '' ?>>روز <?= $d ?></option>
+                                            <?php endfor; ?>
                                         </select>
                                     </div>
-                                    <!-- سال پایان -->
                                     <div>
-                                        <select id="call_deadline_year" name="call_deadline_year" onchange="updateCallDatesPreview()" class="w-full px-2 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-mono font-bold focus:border-indigo-400 outline-none cursor-pointer">
-                                            <option value="1402">۱۴۰۲</option>
-                                            <option value="1403">۱۴۰۳</option>
-                                            <option value="1404">۱۴۰۴</option>
-                                            <option value="1405" selected>۱۴۰۵</option>
-                                            <option value="1406">۱۴۰۶</option>
-                                            <option value="1407">۱۴۰۷</option>
-                                            <option value="1408">۱۴۰۸</option>
+                                        <select id="call_deadline_month" name="call_deadline_month" onchange="updateCallDatesPreview()" class="w-full px-1.5 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-bold focus:border-indigo-400 outline-none cursor-pointer">
+                                            <?php foreach ($jalaliMonthOptions as $mVal => $mText): ?>
+                                                <option value="<?= sprintf('%02d', $mVal) ?>" <?= $mVal === intval($mCallEndJm) ? 'selected' : '' ?>><?= $mText ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <select id="call_deadline_year" name="call_deadline_year" onchange="updateCallDatesPreview()" class="w-full px-2 py-1 bg-slate-900 border border-indigo-500/50 text-white rounded-lg text-xs font-bold focus:border-indigo-400 outline-none cursor-pointer">
+                                            <?php for ($yOpt = 1402; $yOpt <= 1408; $yOpt++): ?>
+                                                <option value="<?= $yOpt ?>" <?= $yOpt === intval($mCallEndJy) ? 'selected' : '' ?>><?= $yOpt ?></option>
+                                            <?php endfor; ?>
                                         </select>
                                     </div>
                                 </div>
-                                <input type="hidden" name="deadline_date" id="call-deadline-date" value="1405/08/10">
+                                <input type="hidden" name="deadline_date" id="call-deadline-date" value="<?= htmlspecialchars($mCallEndStr) ?>">
                             </div>
                         </div>
 
-                        <!-- دکمه‌های فشرده تنظیم سریع بازه زمانی -->
-                        <div class="pt-2 border-t border-slate-800 flex items-center justify-between gap-1 flex-wrap">
+                        <!-- دکمه‌های فشرده تنظیم سریع بازه زمانی (فراخوان / رویداد) -->
+                        <div id="call-quick-range-presets" class="pt-2 border-t border-slate-800 flex items-center justify-between gap-1 flex-wrap">
                             <span class="text-[10px] text-amber-300 font-bold shrink-0">⚡ تنظیم سریع:</span>
                             <div class="flex items-center gap-1 flex-wrap">
                                 <button type="button" onclick="setCallSchedule(0, 7)" class="px-2 py-0.5 rounded bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold cursor-pointer transition-all">🟢 فوری (۷ روزه)</button>
@@ -7837,29 +9031,53 @@ foreach ($managers as $mRow) {
                             </div>
                         </div>
 
+                        <!-- دکمه‌های فشرده تنظیم سریع تک‌تاریخ (تقویم آموزشی / دستاورد) -->
+                        <div id="call-quick-single-presets" class="hidden pt-2 border-t border-slate-800 flex items-center justify-between gap-1 flex-wrap">
+                            <span class="text-[10px] text-amber-300 font-bold shrink-0">⚡ تاریخ سریع:</span>
+                            <div class="flex items-center gap-1 flex-wrap">
+                                <button type="button" onclick="setCallSingleDate(-1)" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[10px] font-bold cursor-pointer transition-all">⚪ دیروز</button>
+                                <button type="button" onclick="setCallSingleDate(0)" class="px-2 py-0.5 rounded bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold cursor-pointer transition-all">🟢 امروز</button>
+                                <button type="button" onclick="setCallSingleDate(1)" class="px-2 py-0.5 rounded bg-amber-950/70 hover:bg-amber-900 text-amber-300 border border-amber-500/40 text-[10px] font-bold cursor-pointer transition-all">🟡 فردا</button>
+                                <button type="button" onclick="setCallSingleDate(7)" class="px-2 py-0.5 rounded bg-indigo-950/70 hover:bg-indigo-900 text-indigo-300 border border-indigo-500/40 text-[10px] font-bold cursor-pointer transition-all">🟡 ۷ روز آینده</button>
+                            </div>
+                        </div>
+
                         <!-- نوار فشرده پیش‌نمایش و مدت زمان -->
                         <div id="call-dates-preview" class="p-2 bg-indigo-950/40 rounded-xl border border-indigo-500/30 text-[11px] text-indigo-200 flex items-center justify-between flex-wrap gap-2 shadow-inner">
                             <div class="flex items-center gap-2">
-                                <span>📅 شروع: <strong id="preview-call-start" class="font-mono text-amber-300 font-bold">۱۴۰۵/۰۷/۲۵</strong></span>
-                                <span class="text-slate-600">|</span>
-                                <span>⏰ پایان: <strong id="preview-call-deadline" class="font-mono text-emerald-300 font-bold">۱۴۰۵/۰۸/۱۰</strong></span>
+                                <span>📅 <span id="preview-call-start-label">شروع</span>: <strong id="preview-call-start" class="text-amber-300 font-bold"><?= htmlspecialchars($mCallStartStr) ?></strong></span>
+                                <span id="preview-call-deadline-wrap" class="inline-flex items-center gap-2">
+                                    <span class="text-slate-600">|</span>
+                                    <span>⏰ پایان: <strong id="preview-call-deadline" class="text-emerald-300 font-bold"><?= htmlspecialchars($mCallEndStr) ?></strong></span>
+                                </span>
                             </div>
                             <div class="flex items-center gap-2">
                                 <span id="preview-call-status-badge" class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">🟢 فعال</span>
-                                <strong id="preview-call-duration" class="font-mono text-white text-[11px]">۱۶ روز مهلت</strong>
+                                <strong id="preview-call-duration" class="text-white text-[11px]">۱۴ روز مهلت</strong>
                             </div>
                         </div>
                     </div>
 
-                    <!-- مهارت هدف و شرح فراخوان (در دو ستون یا فشرده) -->
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                            <label class="block text-slate-300 font-semibold mb-1">مهارت یا تخصص هدف (اختیاری):</label>
-                            <input type="text" name="target_skill" placeholder="مثال: پایتون، فتوشاپ، کمک‌های اولیه..." class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 text-white rounded-xl focus:border-yellow-500 outline-none">
+                    <!-- گزینه پین کردن (فقط برای رویداد و دستاورد) -->
+                    <label id="call-pin-box" class="hidden p-3 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-between gap-3 cursor-pointer">
+                        <div class="flex items-center gap-2.5">
+                            <input type="checkbox" name="is_pinned" id="call-is-pinned-chk" value="1" class="w-4 h-4 rounded cursor-pointer">
+                            <div>
+                                <div class="text-amber-300 font-bold text-xs">📌 پین کردن در صفحه لندینگ</div>
+                                <div class="text-[10px] text-slate-300">در صورت فعال‌سازی، این مورد در اولویت اول بخش خود در صفحه اصلی نمایش داده می‌شود.</div>
+                            </div>
                         </div>
-                        <div>
-                            <label class="block text-slate-300 font-semibold mb-1">شرح مختصر و شرایط فراخوان:</label>
-                            <textarea name="call_description" rows="1" placeholder="توضیحات تمرین، شرایط ثبت‌نام..." class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 text-white rounded-xl focus:border-yellow-500 outline-none resize-none"></textarea>
+                    </label>
+
+                    <!-- مهارت/حوزه و شرح -->
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div id="call-skill-box">
+                            <label id="call-skill-label" class="block text-slate-300 font-semibold mb-1">مهارت یا تخصص هدف (اختیاری):</label>
+                            <input type="text" name="target_skill" id="call-target-skill-inp" placeholder="مثال: پایتون، فتوشاپ، کمک‌های اولیه..." class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 text-white rounded-xl focus:border-yellow-500 outline-none">
+                        </div>
+                        <div id="call-desc-box">
+                            <label class="block text-slate-300 font-semibold mb-1">شرح مختصر و جزئیات:</label>
+                            <textarea name="call_description" id="call-description-inp" rows="1" placeholder="توضیحات، شرایط ثبت‌نام یا جزئیات رویداد..." class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 text-white rounded-xl focus:border-yellow-500 outline-none resize-none"></textarea>
                         </div>
                     </div>
                 </div>
@@ -7869,7 +9087,7 @@ foreach ($managers as $mRow) {
                     <button type="button" onclick="closeCreateCallModal()" class="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-bold cursor-pointer transition-colors">
                         انصراف
                     </button>
-                    <button type="submit" class="px-5 py-2 bg-gradient-to-r from-yellow-500 to-amber-500 hover:from-yellow-400 hover:to-amber-400 text-slate-950 rounded-xl font-bold cursor-pointer shadow-md transition-all">
+                    <button type="submit" id="call-submit-btn" class="px-5 py-2 bg-gradient-to-r from-yellow-500 to-amber-500 hover:from-yellow-400 hover:to-amber-400 text-slate-950 rounded-xl font-bold cursor-pointer shadow-md transition-all">
                         انتشار فراخوان 📢
                     </button>
                 </div>
@@ -7884,7 +9102,7 @@ foreach ($managers as $mRow) {
                 <h3 id="jwtPayloadTitle" class="text-sm font-bold text-white">بازبینی ساختار توکن JWT</h3>
                 <button type="button" onclick="closeJwtPayloadModal()" class="text-slate-400 hover:text-white text-lg cursor-pointer">✕</button>
             </div>
-            <pre id="jwtPayloadJsonBody" dir="ltr" class="bg-slate-950 border border-slate-800 rounded-xl p-4 text-[11px] font-mono text-emerald-300 overflow-x-auto max-h-[60vh] leading-relaxed"></pre>
+            <pre id="jwtPayloadJsonBody" dir="ltr" class="bg-slate-950 border border-slate-800 rounded-xl p-4 text-[11px] text-emerald-300 overflow-x-auto max-h-[60vh] leading-relaxed"></pre>
             <div class="flex justify-end pt-2 border-t border-slate-800">
                 <button type="button" onclick="closeJwtPayloadModal()" class="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl cursor-pointer">بستن</button>
             </div>
@@ -7902,7 +9120,7 @@ foreach ($managers as $mRow) {
                         <span>⚙️</span>
                         <span>تنظیم سیاست دسترسی‌های مدیر: <span id="policy-mgr-name" class="text-indigo-300"></span></span>
                     </h3>
-                    <p class="text-[11px] text-slate-400 mt-0.5 font-mono" id="policy-mgr-nid"></p>
+                    <p class="text-[11px] text-slate-400 mt-0.5" id="policy-mgr-nid"></p>
                 </div>
                 <button type="button" onclick="closeManagerPolicyModal()" class="text-slate-400 hover:text-white text-lg cursor-pointer">✕</button>
             </div>
@@ -7921,7 +9139,7 @@ foreach ($managers as $mRow) {
                         <input type="checkbox" name="mgr_permissions[]" value="<?= htmlspecialchars($permItem['permission_key']) ?>" class="mgr-policy-checkbox mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-500 focus:ring-indigo-500">
                         <div class="min-w-0">
                             <div class="text-xs font-bold text-slate-200 leading-snug"><?= htmlspecialchars($permItem['permission_label']) ?></div>
-                            <div class="text-[10px] font-mono text-slate-500 mt-0.5"><?= htmlspecialchars($permItem['permission_key']) ?></div>
+                            <div class="text-[10px] text-slate-500 mt-0.5"><?= htmlspecialchars($permItem['permission_key']) ?></div>
                         </div>
                     </label>
                 <?php endforeach; ?>
@@ -7949,12 +9167,12 @@ foreach ($managers as $mRow) {
 
             <div class="p-3 bg-rose-950/30 border border-rose-500/30 rounded-xl text-xs text-slate-200 space-y-1">
                 <div>کاربر انتخابی برای حذف: <strong id="del-mgr-name" class="text-white"></strong></div>
-                <div class="font-mono text-[11px] text-rose-300" id="del-mgr-nid"></div>
+                <div class="text-[11px] text-rose-300" id="del-mgr-nid"></div>
             </div>
 
             <div>
                 <label class="block text-xs font-bold text-slate-300 mb-1.5">رمز ثابت ۱۰ رقمی حذف مدیر *</label>
-                <input type="password" name="delete_manager_secret" id="del-mgr-secret-input" maxlength="10" autocomplete="off" required placeholder="رمز ۱۰ کاراکتری امنیتی را وارد کنید" class="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 focus:border-rose-500 text-white rounded-xl text-xs font-mono outline-none" dir="ltr">
+                <input type="password" name="delete_manager_secret" id="del-mgr-secret-input" maxlength="10" autocomplete="off" required placeholder="رمز ۱۰ کاراکتری امنیتی را وارد کنید" class="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 focus:border-rose-500 text-white rounded-xl text-xs outline-none" dir="ltr">
             </div>
 
             <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
@@ -7983,8 +9201,70 @@ foreach ($managers as $mRow) {
             'festivals': 'سامانه جشنواره‌ها، المپیادها و داوطلبان دانشجویی',
             'skills': 'بانک مهارت‌های دانشجویی و استعدادیابی (جستجوی زنده)',
             'welfare': 'مدیریت خدمات رفاهی، نوبت‌دهی سالن بدنسازی و سانس‌های ورزشی پردیس',
+            'academic_terms': 'مدیریت فصول تحصیلی، کد ترم‌ها و دروس کاردانی / کارشناسی',
             'authjwt': 'مدیریت دسترسی مبتنی بر توکن JWT و ماتریس مجوزهای RBAC'
         };
+
+        function setAcademicYearPair(startYear, endYear) {
+            const sInp = document.getElementById('term-year-start-inp');
+            const eInp = document.getElementById('term-year-end-inp');
+            if (sInp) sInp.value = String(startYear);
+            if (eInp) eInp.value = String(endYear);
+        }
+
+        function syncAcademicYearEnd(startVal) {
+            const eInp = document.getElementById('term-year-end-inp');
+            if (!eInp) return;
+            const norm = String(startVal || '').replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).trim();
+            if (/^\d{4}$/.test(norm)) {
+                eInp.value = String(parseInt(norm, 10) + 1);
+            }
+        }
+
+        function setAcademicTermSeason(season) {
+            const inp = document.getElementById('term-season-inp');
+            const btnMehr = document.getElementById('term-season-btn-mehr');
+            const btnBahman = document.getElementById('term-season-btn-bahman');
+            const codeInp = document.getElementById('term-code-inp');
+            if (inp) inp.value = season;
+            if (season === 'بهمن') {
+                if (btnMehr) btnMehr.className = 'p-2.5 rounded-xl border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-700 font-bold text-center transition-all cursor-pointer';
+                if (btnBahman) btnBahman.className = 'p-2.5 rounded-xl border border-cyan-500/40 bg-cyan-600 text-white font-bold text-center transition-all cursor-pointer';
+                if (codeInp && !codeInp.value) codeInp.placeholder = 'مثال: 4042';
+            } else {
+                if (btnMehr) btnMehr.className = 'p-2.5 rounded-xl border border-amber-500/40 bg-amber-600 text-white font-bold text-center transition-all cursor-pointer';
+                if (btnBahman) btnBahman.className = 'p-2.5 rounded-xl border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-700 font-bold text-center transition-all cursor-pointer';
+                if (codeInp && !codeInp.value) codeInp.placeholder = 'مثال: 4041';
+            }
+        }
+
+        function setCourseDegreeLevel(degreeLevel) {
+            const inp = document.getElementById('course-degree-inp');
+            const btnKar = document.getElementById('deg-btn-kardani');
+            const btnKsh = document.getElementById('deg-btn-karshenasi');
+            if (inp) inp.value = degreeLevel;
+            if (degreeLevel === 'کارشناسی') {
+                if (btnKar) btnKar.className = 'p-2 rounded-xl border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-700 font-bold text-center transition-all cursor-pointer';
+                if (btnKsh) btnKsh.className = 'p-2 rounded-xl border border-indigo-500/40 bg-indigo-600 text-white font-bold text-center transition-all cursor-pointer';
+            } else {
+                if (btnKar) btnKar.className = 'p-2 rounded-xl border border-emerald-500/40 bg-emerald-600 text-white font-bold text-center transition-all cursor-pointer';
+                if (btnKsh) btnKsh.className = 'p-2 rounded-xl border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-700 font-bold text-center transition-all cursor-pointer';
+            }
+        }
+
+        function selectCourseFormTarget(termId, degreeLevel) {
+            const termSel = document.getElementById('course-term-select');
+            if (termSel) termSel.value = String(termId);
+            setCourseDegreeLevel(degreeLevel === 'کارشناسی' ? 'کارشناسی' : 'کاردانی');
+            const formCard = document.getElementById('term-course-form-card');
+            if (formCard && formCard.scrollIntoView) {
+                formCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+            const nameInp = document.getElementById('course-name-inp');
+            if (nameInp) {
+                setTimeout(() => nameInp.focus(), 250);
+            }
+        }
 
         const allRoomsList = <?= json_encode($allRooms, JSON_UNESCAPED_UNICODE) ?>;
         const allHousedData = <?= json_encode($housedAllocations, JSON_UNESCAPED_UNICODE) ?>;
@@ -7993,6 +9273,55 @@ foreach ($managers as $mRow) {
         const allFestivalCalls = <?= json_encode($festivalCalls, JSON_UNESCAPED_UNICODE) ?>;
 
         // نقشه گراف خوابگاه مدیر از طریق ماژول React تعبیه‌شده در تب #tab-dormgraph بارگذاری می‌شود.
+        const SAMAD_DORM_GRAPH_SESSION = <?= json_encode($dormGraphBridgeSession, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+
+        function postManagerDormGraphSession() {
+            const iframe = document.getElementById('manager-dorm-graph-iframe');
+            if (!iframe || !iframe.contentWindow || !SAMAD_DORM_GRAPH_SESSION || !SAMAD_DORM_GRAPH_SESSION.token) return;
+            const currentSrc = iframe.getAttribute('src') || '';
+            if (!currentSrc || currentSrc === 'about:blank') return;
+            try {
+                iframe.contentWindow.postMessage({
+                    type: 'SAMAD_DORM_GRAPH_SESSION',
+                    session: SAMAD_DORM_GRAPH_SESSION
+                }, window.location.origin);
+            } catch (e) {}
+        }
+
+        window.addEventListener('message', function (event) {
+            if (event.origin !== window.location.origin) return;
+            const iframe = document.getElementById('manager-dorm-graph-iframe');
+            if (!iframe || event.source !== iframe.contentWindow) return;
+            if (event.data && event.data.type === 'SAMAD_DORM_GRAPH_REQUEST_SESSION') {
+                postManagerDormGraphSession();
+            }
+        });
+
+        function ensureManagerDormGraphLoaded(forceReload = false) {
+            const iframe = document.getElementById('manager-dorm-graph-iframe');
+            if (!iframe) return;
+            const targetSrc = iframe.getAttribute('data-src') || 'dorm_graph/index.html?mode=php&role=manager&embed=1';
+            const currentSrc = iframe.getAttribute('src') || '';
+            if (forceReload || !currentSrc || currentSrc === 'about:blank') {
+                if (forceReload) {
+                    try {
+                        const u = new URL(targetSrc, window.location.href);
+                        u.searchParams.set('_t', String(Date.now()));
+                        iframe.setAttribute('src', u.pathname + u.search + u.hash);
+                    } catch (e) {
+                        iframe.setAttribute('src', targetSrc + (targetSrc.includes('?') ? '&' : '?') + '_t=' + Date.now());
+                    }
+                } else {
+                    iframe.setAttribute('src', targetSrc);
+                }
+            } else {
+                postManagerDormGraphSession();
+            }
+        }
+
+        function reloadManagerDormGraph() {
+            ensureManagerDormGraphLoaded(true);
+        }
 
         function filterJwtTable() {
             const q = (document.getElementById('jwtSearchInput')?.value || '').trim().toLowerCase();
@@ -8093,6 +9422,10 @@ foreach ($managers as $mRow) {
             const titleEl = document.getElementById('top-title');
             if (titleEl && tabTitles[tabId]) {
                 titleEl.textContent = tabTitles[tabId];
+            }
+
+            if (tabId === 'dormgraph') {
+                ensureManagerDormGraphLoaded(false);
             }
 
             const url = new URL(window.location);
@@ -8253,7 +9586,6 @@ foreach ($managers as $mRow) {
                 if (daysInput.value === 'شنبه تا چهارشنبه') daysInput.value = 'شنبه تا پنج‌شنبه';
                 hoursLabel.textContent = 'ساعات کاری اداری *';
                 if (hoursInput.value === '۲۲:۰۰ الی ۰۶:۰۰ (شیفت شب)') hoursInput.value = '۰۸:۰۰ الی ۱۶:۰۰ (اداری)';
-                if (passInput.value === 'Super@12345') passInput.value = 'Admin@12345';
                 hintEl.className = 'text-[11px] text-indigo-300 font-semibold';
                 hintEl.textContent = 'نقش انتخابی: مدیر (بر اساس دسترسی‌های انتخاب‌شده در بخش سیاست دسترسی)';
                 submitBtn.className = 'px-5 py-2.5 bg-gradient-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-400 text-white font-bold rounded-xl text-xs shadow-md transition-all cursor-pointer';
@@ -8271,7 +9603,6 @@ foreach ($managers as $mRow) {
                 if (daysInput.value === 'شنبه تا پنج‌شنبه') daysInput.value = 'شنبه تا چهارشنبه';
                 hoursLabel.textContent = 'ساعات کاری شیفت *';
                 if (hoursInput.value === '۰۸:۰۰ الی ۱۶:۰۰ (اداری)') hoursInput.value = '۲۲:۰۰ الی ۰۶:۰۰ (شیفت شب)';
-                if (passInput.value === 'Admin@12345') passInput.value = 'Super@12345';
                 hintEl.className = 'text-[11px] text-amber-300/90';
                 hintEl.textContent = 'نقش انتخابی: سرپرست شیفت (دسترسی به پنل سرپرست خوابگاه)';
                 submitBtn.className = 'px-5 py-2.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-slate-950 font-bold rounded-xl text-xs shadow-md transition-all cursor-pointer';
@@ -8416,7 +9747,7 @@ foreach ($managers as $mRow) {
                                         ${occ.dorm_status}${guestInfo}
                                     </span>
                                 </div>
-                                <div class="text-slate-400 flex items-center gap-2 font-mono">
+                                <div class="text-slate-400 flex items-center gap-2">
                                     <span>ش.د: <strong class="text-indigo-400">${occ.student_id}</strong></span>
                                     <span>|</span>
                                     <span>کدملی: <strong class="text-cyan-300">${occ.national_id}</strong></span>
@@ -8435,7 +9766,7 @@ foreach ($managers as $mRow) {
                         </div>
 
                         <div class="flex sm:flex-col items-center sm:items-end gap-2 shrink-0 w-full sm:w-auto justify-between border-t sm:border-t-0 pt-2 sm:pt-0 border-slate-800">
-                            <span class="text-[11px] text-slate-400 font-mono">
+                            <span class="text-[11px] text-slate-400">
                                 📞 ${occ.mobile || '-'}
                             </span>
                             <button type="button" onclick='openStudentCardModal(${cardDataJson})' class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all shadow-md cursor-pointer flex items-center gap-1">
@@ -8521,6 +9852,172 @@ foreach ($managers as $mRow) {
 
         function openStudentCardFromAlloc(student) {
             openStudentCardModal(student);
+        }
+
+        let currentRecoveryStudent = null;
+        let currentRecoveryPayload = null;
+
+        function openStudentRecoveryModal(student) {
+            if (!student || !student.student_id) return;
+            currentRecoveryStudent = student;
+            currentRecoveryPayload = null;
+
+            document.getElementById('rec-std-name').textContent = student.full_name || '-';
+            document.getElementById('rec-std-id').textContent = student.student_id || '-';
+            document.getElementById('rec-std-nid').textContent = student.national_id || '-';
+            document.getElementById('rec-std-room').textContent =
+                'اتاق ' + (student.room_number || '-') + (student.floor ? ' (' + student.floor + ')' : '');
+
+            document.getElementById('rec-step-confirm').classList.remove('hidden');
+            document.getElementById('rec-step-ready').classList.add('hidden');
+
+            const errBox = document.getElementById('rec-error-box');
+            if (errBox) {
+                errBox.classList.add('hidden');
+                errBox.textContent = '';
+            }
+            const issueBtn = document.getElementById('rec-issue-btn');
+            if (issueBtn) {
+                issueBtn.disabled = false;
+                issueBtn.textContent = '🔑 صدور رمز جدید و آماده چاپ';
+            }
+
+            const modal = document.getElementById('studentRecoveryModal');
+            if (modal) modal.classList.remove('hidden');
+        }
+
+        function closeStudentRecoveryModal() {
+            const modal = document.getElementById('studentRecoveryModal');
+            if (modal) modal.classList.add('hidden');
+        }
+
+        async function issueStudentRecoveryCredentials() {
+            if (!currentRecoveryStudent || !currentRecoveryStudent.student_id) return;
+            const issueBtn = document.getElementById('rec-issue-btn');
+            const errBox = document.getElementById('rec-error-box');
+            if (errBox) {
+                errBox.classList.add('hidden');
+                errBox.textContent = '';
+            }
+            if (issueBtn) {
+                issueBtn.disabled = true;
+                issueBtn.textContent = 'در حال صدور رمز عبور جدید...';
+            }
+
+            try {
+                const body = new URLSearchParams();
+                body.set('action_issue_student_recovery_credentials', '1');
+                body.set('student_id', String(currentRecoveryStudent.student_id));
+
+                const res = await fetch(window.location.pathname, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    },
+                    body: body.toString()
+                });
+                const data = await res.json();
+                if (!res.ok || !data || !data.success) {
+                    throw new Error((data && data.message) ? data.message : 'خطا در صدور اطلاعات ورود جدید');
+                }
+
+                currentRecoveryPayload = data;
+                document.getElementById('rec-issued-username').textContent = data.student_id || '';
+                document.getElementById('rec-issued-nid').textContent = data.national_id || '';
+                document.getElementById('rec-issued-password').textContent = data.temp_password || '';
+
+                document.getElementById('rec-step-confirm').classList.add('hidden');
+                document.getElementById('rec-step-ready').classList.remove('hidden');
+            } catch (e) {
+                if (errBox) {
+                    errBox.textContent = e.message || 'برقراری ارتباط با سرور با خطا مواجه شد.';
+                    errBox.classList.remove('hidden');
+                }
+                if (issueBtn) {
+                    issueBtn.disabled = false;
+                    issueBtn.textContent = '🔑 صدور رمز جدید و آماده چاپ';
+                }
+            }
+        }
+
+        function printStudentRecoverySlip() {
+            const p = currentRecoveryPayload;
+            if (!p || !p.student_id || !p.temp_password) return;
+
+            let iframe = document.getElementById('print_recovery_frame');
+            if (!iframe) {
+                iframe = document.createElement('iframe');
+                iframe.id = 'print_recovery_frame';
+                iframe.style.position = 'fixed';
+                iframe.style.right = '0';
+                iframe.style.bottom = '0';
+                iframe.style.width = '0';
+                iframe.style.height = '0';
+                iframe.style.border = '0';
+                document.body.appendChild(iframe);
+            }
+
+            const doc = iframe.contentWindow.document;
+            doc.open();
+            doc.write(
+                '<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="UTF-8">' +
+                '<title>برگه رسمی اطلاعات ورود دانشجو - سامانه صمد</title>' +
+                '<link rel="stylesheet" href="' + new URL('assets/fonts/fonts.css', window.location.href).href + '">' +
+                '<style>' +
+                'body{font-family:Vazirmatn,tahoma,sans-serif;margin:0;padding:28px;direction:rtl;text-align:right;color:#0f172a;background:#fff;}' +
+                '*{box-sizing:border-box;}' +
+                '.slip{max-width:580px;margin:0 auto;border:2px solid #0f172a;border-radius:14px;padding:24px;}' +
+                '.hdr{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #cbd5e1;padding-bottom:14px;margin-bottom:16px;}' +
+                '.hdr h1{font-size:15px;margin:0 0 4px 0;color:#0f172a;}' +
+                '.hdr p{font-size:11px;margin:0;color:#475569;}' +
+                '.meta{font-size:11px;color:#334155;text-align:left;line-height:1.7;}' +
+                '.box{background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:14px;margin-bottom:14px;}' +
+                '.row{display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px dashed #e2e8f0;font-size:12px;}' +
+                '.row:last-child{border-bottom:0;}' +
+                '.cred{background:#eff6ff;border:2px solid #2563eb;border-radius:10px;padding:16px;margin-bottom:14px;}' +
+                '.cred-title{font-size:12px;font-weight:bold;color:#1e3a8a;margin-bottom:10px;}' +
+                '.pass-val{font-size:18px;font-weight:900;letter-spacing:1.5px;color:#0f172a;background:#fff;border:1px solid #93c5fd;border-radius:8px;padding:6px 14px;direction:ltr;display:inline-block;}' +
+                '.note{font-size:11px;color:#334155;background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;padding:10px 12px;line-height:1.8;}' +
+                '.sign{display:flex;justify-content:space-between;margin-top:26px;font-size:11px;color:#475569;}' +
+                '</style></head><body>' +
+                '<div class="slip">' +
+                '<div class="hdr"><div><h1>برگه رسمی بازیابی اطلاعات ورود به سامانه صمد</h1><p>دانشگاه ملی مهارت واحد پسران نیشابور — مدیریت امور دانشجویی و خوابگاه‌ها</p></div>' +
+                '<div class="meta"><div>تاریخ صدور: <strong id="pr-date"></strong></div><div>ساعت: <strong id="pr-time"></strong></div></div></div>' +
+                '<div class="box">' +
+                '<div class="row"><span>نام و نام خانوادگی:</span><strong id="pr-name"></strong></div>' +
+                '<div class="row"><span>دانشکده / پردیس:</span><strong id="pr-campus"></strong></div>' +
+                '<div class="row"><span>رشته تحصیلی:</span><strong id="pr-field"></strong></div>' +
+                '<div class="row"><span>اتاق و طبقه اسکان:</span><strong id="pr-room"></strong></div>' +
+                '</div>' +
+                '<div class="cred">' +
+                '<div class="cred-title">مشخصات ورود جدید دانشجو</div>' +
+                '<div class="row"><span>نام کاربری اصلی (شماره دانشجویی):</span><strong id="pr-user" dir="ltr"></strong></div>' +
+                '<div class="row"><span>نام کاربری جایگزین (کد ملی):</span><strong id="pr-nid" dir="ltr"></strong></div>' +
+                '<div class="row"><span>کلمه عبور موقت جدید:</span><span class="pass-val" id="pr-pass"></span></div>' +
+                '</div>' +
+                '<div class="note">توصیه امنیتی: این برگه محرمانه است. لطفاً بلافاصله پس از ورود به میزکار دانشجویی، از بخش «پروفایل و تغییر کلمه عبور» رمز خود را به یک کلمه عبور شخصی تغییر دهید.</div>' +
+                '<div class="sign"><span>صادرکننده: <strong id="pr-issuer"></strong></span><span>امضا و مهر امور خوابگاه‌ها</span></div>' +
+                '</div></body></html>'
+            );
+            doc.close();
+
+            doc.getElementById('pr-date').textContent = p.issued_date || '';
+            doc.getElementById('pr-time').textContent = p.issued_time || '';
+            doc.getElementById('pr-name').textContent = p.full_name || '';
+            doc.getElementById('pr-campus').textContent = p.campus || 'پردیس نیشابور';
+            doc.getElementById('pr-field').textContent = p.field_of_study || '-';
+            doc.getElementById('pr-room').textContent = p.room_number ? ('اتاق ' + p.room_number + (p.floor ? ' (' + p.floor + ')' : '')) : '-';
+            doc.getElementById('pr-user').textContent = p.student_id || '';
+            doc.getElementById('pr-nid').textContent = p.national_id || '';
+            doc.getElementById('pr-pass').textContent = p.temp_password || '';
+            doc.getElementById('pr-issuer').textContent = p.issued_by || 'مدیریت';
+
+            setTimeout(() => {
+                iframe.contentWindow.focus();
+                iframe.contentWindow.print();
+            }, 300);
         }
 
         function filterHousedTable() {
@@ -9261,15 +10758,109 @@ foreach ($managers as $mRow) {
         }
 
         // ===================== FESTIVALS CALLS JS =====================
+        let currentCallStatusFilter = 'all';
+        let currentCallTypeFilter = 'all';
+        let isEditingFestivalCall = false;
+
+        function setSelectJalaliDate(prefix, dateStr) {
+            const parts = String(dateStr || '').replace(/-/g, '/').split('/');
+            if (parts.length !== 3) return;
+            const y = parseInt(parts[0], 10);
+            const m = parseInt(parts[1], 10);
+            const d = parseInt(parts[2], 10);
+            const yEl = document.getElementById(prefix + '_year');
+            const mEl = document.getElementById(prefix + '_month');
+            const dEl = document.getElementById(prefix + '_day');
+            if (yEl && !isNaN(y)) yEl.value = String(y);
+            if (mEl && !isNaN(m)) mEl.value = (m < 10 ? '0' : '') + m;
+            if (dEl && !isNaN(d)) dEl.value = (d < 10 ? '0' : '') + d;
+        }
+
         function openCreateCallModal() {
             const m = document.getElementById('createFestivalCallModal');
-            if (m) {
-                m.classList.remove('hidden');
-                m.style.display = 'flex';
-                if (typeof updateCallDatesPreview === 'function') {
-                    updateCallDatesPreview();
-                }
+            if (!m) return;
+            isEditingFestivalCall = false;
+            const actionInp = document.getElementById('call-form-action-inp');
+            const editIdInp = document.getElementById('call-edit-id-inp');
+            const headerTitle = document.getElementById('modal-call-header-title');
+            const titleInp = document.getElementById('call-title-inp');
+            const catSel = document.getElementById('call-category-select');
+            const teamSel = document.getElementById('call-target-team-select');
+            const locInp = document.getElementById('call-event-location-inp');
+            const skillInp = document.getElementById('call-target-skill-inp');
+            const descInp = document.getElementById('call-description-inp');
+            const pinChk = document.getElementById('call-is-pinned-chk');
+
+            if (actionInp) actionInp.name = 'action_create_festival_call';
+            if (editIdInp) editIdInp.value = '';
+            if (headerTitle) headerTitle.textContent = 'صدور فراخوان هوشمند یا ثبت محتوای لندینگ';
+            if (titleInp) titleInp.value = '';
+            if (catSel) catSel.value = 'sports';
+            if (teamSel) teamSel.value = '';
+            if (locInp) locInp.value = '';
+            if (skillInp) skillInp.value = '';
+            if (descInp) descInp.value = '';
+            if (pinChk) pinChk.checked = false;
+
+            setCallSchedule(0, 14);
+            const callTypeBtn = document.querySelector('.call-entry-type-btn[data-entry="call"]');
+            setCallEntryType('call', callTypeBtn);
+
+            m.classList.remove('hidden');
+            m.style.display = 'flex';
+        }
+
+        function openEditCallModal(btn) {
+            const m = document.getElementById('createFestivalCallModal');
+            if (!m || !btn) return;
+            let data = null;
+            try {
+                data = JSON.parse(btn.getAttribute('data-edit') || '{}');
+            } catch (e) {
+                return;
             }
+            if (!data || !data.id) return;
+
+            isEditingFestivalCall = true;
+            const actionInp = document.getElementById('call-form-action-inp');
+            const editIdInp = document.getElementById('call-edit-id-inp');
+            const headerTitle = document.getElementById('modal-call-header-title');
+            const titleInp = document.getElementById('call-title-inp');
+            const catSel = document.getElementById('call-category-select');
+            const teamSel = document.getElementById('call-target-team-select');
+            const locInp = document.getElementById('call-event-location-inp');
+            const skillInp = document.getElementById('call-target-skill-inp');
+            const descInp = document.getElementById('call-description-inp');
+            const pinChk = document.getElementById('call-is-pinned-chk');
+
+            if (actionInp) actionInp.name = 'action_update_festival_call';
+            if (editIdInp) editIdInp.value = String(data.id);
+            if (headerTitle) headerTitle.textContent = 'ویرایش و مدیریت مورد «' + (data.title || '') + '»';
+
+            const entryType = data.entry_type || 'call';
+            const typeBtn = document.querySelector(`.call-entry-type-btn[data-entry="${entryType}"]`);
+            setCallEntryType(entryType, typeBtn);
+
+            if (titleInp) titleInp.value = data.title || '';
+            if (catSel) {
+                catSel.value = data.category || 'general';
+                toggleSportsTarget(catSel.value);
+            }
+            if (teamSel) teamSel.value = data.target_sports_team || '';
+            if (locInp) locInp.value = data.event_location || '';
+            if (skillInp) skillInp.value = data.target_skill || '';
+            if (descInp) descInp.value = data.description || '';
+            if (pinChk) pinChk.checked = Boolean(Number(data.is_pinned));
+
+            if (data.start_date) setSelectJalaliDate('call_start', data.start_date);
+            if (data.deadline_date) setSelectJalaliDate('call_deadline', data.deadline_date);
+            if (entryType === 'calendar' || entryType === 'achievement') {
+                setSelectJalaliDate('call_deadline', data.start_date || data.deadline_date);
+            }
+            updateCallDatesPreview();
+
+            m.classList.remove('hidden');
+            m.style.display = 'flex';
         }
 
         function closeCreateCallModal() {
@@ -9280,10 +10871,130 @@ foreach ($managers as $mRow) {
             }
         }
 
+        function setCallEntryType(type, btn) {
+            const inp = document.getElementById('call-entry-type-input');
+            if (inp) inp.value = type;
+            document.querySelectorAll('.call-entry-type-btn').forEach(b => {
+                const isSelected = (b.getAttribute('data-entry') === type);
+                if (isSelected) {
+                    b.className = 'call-entry-type-btn px-2.5 py-2 rounded-xl font-bold bg-indigo-600 text-white border border-indigo-500/40 text-center cursor-pointer transition-all';
+                } else {
+                    b.className = 'call-entry-type-btn px-2.5 py-2 rounded-xl bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 text-center cursor-pointer transition-all';
+                }
+            });
+            onCallEntryTypeChange(type);
+        }
+
+        function onCallEntryTypeChange(type) {
+            const t = type || 'call';
+            const isSingleDate = (t === 'calendar' || t === 'achievement');
+            const catSel = document.getElementById('call-category-select');
+            const locBox = document.getElementById('call-event-location-box');
+            const pinBox = document.getElementById('call-pin-box');
+            const skillBox = document.getElementById('call-skill-box');
+            const skillLabel = document.getElementById('call-skill-label');
+            const skillInp = document.getElementById('call-target-skill-inp');
+            const descBox = document.getElementById('call-desc-box');
+            const hintEl = document.getElementById('call-entry-type-hint');
+            const titleLbl = document.getElementById('call-title-label');
+            const submitBtn = document.getElementById('call-submit-btn');
+            const headerIcon = document.getElementById('modal-call-header-icon');
+            const startLbl = document.getElementById('call-start-date-label');
+            const deadRow = document.getElementById('call-deadline-date-row');
+            const rangePresets = document.getElementById('call-quick-range-presets');
+            const singlePresets = document.getElementById('call-quick-single-presets');
+            const prevDeadWrap = document.getElementById('preview-call-deadline-wrap');
+            const prevStartLbl = document.getElementById('preview-call-start-label');
+            const pinChk = document.getElementById('call-is-pinned-chk');
+
+            if (deadRow) deadRow.classList.toggle('hidden', isSingleDate);
+            if (rangePresets) rangePresets.classList.toggle('hidden', isSingleDate);
+            if (singlePresets) singlePresets.classList.toggle('hidden', !isSingleDate);
+            if (prevDeadWrap) prevDeadWrap.classList.toggle('hidden', isSingleDate);
+            if (prevStartLbl) {
+                prevStartLbl.textContent = isSingleDate ? 'تاریخ ثبت' : 'شروع';
+            }
+
+            if (locBox) locBox.classList.toggle('hidden', t !== 'event');
+            if (pinBox) {
+                const canPin = (t === 'event' || t === 'achievement');
+                pinBox.classList.toggle('hidden', !canPin);
+                if (!canPin && pinChk && !isEditingFestivalCall) pinChk.checked = false;
+            }
+            if (skillBox) {
+                const showSkill = (t === 'call' || t === 'achievement');
+                skillBox.classList.toggle('hidden', !showSkill);
+            }
+            if (descBox) {
+                descBox.classList.toggle('sm:col-span-2', (t === 'event' || t === 'calendar'));
+            }
+            if (skillLabel && skillInp) {
+                if (t === 'achievement') {
+                    skillLabel.textContent = 'حوزه دستاورد / پروژه (اختیاری):';
+                    skillInp.placeholder = 'مثال: رباتیک و مکاترونیک، توسعه وب، هوش مصنوعی...';
+                } else {
+                    skillLabel.textContent = 'مهارت یا تخصص هدف (اختیاری):';
+                    skillInp.placeholder = 'مثال: پایتون، فتوشاپ، کمک‌های اولیه...';
+                }
+            }
+
+            if (hintEl) {
+                if (t === 'event') {
+                    hintEl.textContent = 'این مورد در بخش «رویدادهای پیش‌رو» صفحه لندینگ نمایش داده می‌شود و امکان پین کردن دارد.';
+                } else if (t === 'calendar') {
+                    hintEl.textContent = 'تک‌تاریخی: اگر تاریخ گذشته باشد فقط در دیتابیس ذخیره می‌شود، اگر امروز باشد در لندینگ نمایش داده می‌شود، و اگر آینده باشد در پنل مدیر تا رسیدن موعد می‌ماند.';
+                } else if (t === 'achievement') {
+                    hintEl.textContent = 'تک‌تاریخی: با تاریخ ثبت در بخش «دستاوردها و پروژه‌های منتخب» صفحه لندینگ منتشر می‌شود و امکان پین کردن دارد.';
+                } else {
+                    hintEl.textContent = 'حالت عادی: هم در تابلو اعلانات لندینگ نمایش داده می‌شود و هم در پنل دانشجویان هدف ارسال می‌گردد.';
+                }
+            }
+
+            if (titleLbl) {
+                if (t === 'event') titleLbl.textContent = 'عنوان رویداد پیش‌رو *';
+                else if (t === 'calendar') titleLbl.textContent = 'عنوان رویداد تقویم آموزشی *';
+                else if (t === 'achievement') titleLbl.textContent = 'عنوان دستاورد یا پروژه منتخب *';
+                else titleLbl.textContent = 'عنوان فراخوان یا رویداد *';
+            }
+
+            if (startLbl) {
+                if (t === 'calendar') {
+                    startLbl.textContent = 'تاریخ ثبت تقویم آموزشی *:';
+                } else if (t === 'achievement') {
+                    startLbl.textContent = 'تاریخ ثبت دستاورد *:';
+                } else {
+                    startLbl.textContent = 'تاریخ شروع *:';
+                }
+            }
+
+            if (headerIcon && submitBtn) {
+                if (t === 'event') {
+                    headerIcon.textContent = '🗓️';
+                    submitBtn.textContent = isEditingFestivalCall ? 'ذخیره تغییرات رویداد ✏️' : 'ثبت و انتشار رویداد 🗓️';
+                } else if (t === 'calendar') {
+                    headerIcon.textContent = '📅';
+                    submitBtn.textContent = isEditingFestivalCall ? 'ذخیره تغییرات تقویم ✏️' : 'ثبت در تقویم آموزشی 📅';
+                } else if (t === 'achievement') {
+                    headerIcon.textContent = '🏆';
+                    submitBtn.textContent = isEditingFestivalCall ? 'ذخیره تغییرات دستاورد ✏️' : 'ثبت و انتشار دستاورد 🏆';
+                } else {
+                    headerIcon.textContent = '📢';
+                    submitBtn.textContent = isEditingFestivalCall ? 'ذخیره تغییرات فراخوان ✏️' : 'انتشار فراخوان 📢';
+                }
+            }
+
+            toggleSportsTarget(catSel ? catSel.value : 'general');
+            if (typeof updateCallDatesPreview === 'function') {
+                updateCallDatesPreview();
+            }
+        }
+
         function toggleSportsTarget(cat) {
             const box = document.getElementById('call-sports-target-box');
+            const entryInp = document.getElementById('call-entry-type-input');
+            const entryType = entryInp ? entryInp.value : 'call';
             if (box) {
-                if (cat === 'sports') {
+                if (entryType === 'call' && cat === 'sports') {
                     box.classList.remove('hidden');
                 } else {
                     box.classList.add('hidden');
@@ -9411,31 +11122,53 @@ foreach ($managers as $mRow) {
             deadInp.value = `${j.jy}/${mm}/${dd}`;
         }
 
+        function applyCallGridFilters() {
+            document.querySelectorAll('.festival-call-item').forEach(card => {
+                const s = card.getAttribute('data-status') || 'active';
+                const t = card.getAttribute('data-entry-type') || 'call';
+                const matchStatus = (currentCallStatusFilter === 'all' || s === currentCallStatusFilter);
+                const matchType = (currentCallTypeFilter === 'all' || t === currentCallTypeFilter);
+                card.style.display = (matchStatus && matchType) ? 'block' : 'none';
+            });
+        }
+
+        function filterCallsByType(typeKey, btn) {
+            currentCallTypeFilter = typeKey || 'all';
+            document.querySelectorAll('.call-type-filter-btn').forEach(b => {
+                b.className = 'call-type-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 cursor-pointer transition-all';
+            });
+            if (btn) {
+                if (typeKey === 'event') {
+                    btn.className = 'call-type-filter-btn px-2.5 py-1 rounded-lg font-bold bg-cyan-600 text-white cursor-pointer transition-all';
+                } else if (typeKey === 'calendar') {
+                    btn.className = 'call-type-filter-btn px-2.5 py-1 rounded-lg font-bold bg-amber-600 text-white cursor-pointer transition-all';
+                } else if (typeKey === 'achievement') {
+                    btn.className = 'call-type-filter-btn px-2.5 py-1 rounded-lg font-bold bg-yellow-600 text-white cursor-pointer transition-all';
+                } else {
+                    btn.className = 'call-type-filter-btn px-2.5 py-1 rounded-lg font-bold bg-indigo-600 text-white cursor-pointer transition-all';
+                }
+            }
+            applyCallGridFilters();
+        }
+
         // فیلتر وضعیت فراخوان‌ها (همه، فعال، آینده، پایان‌یافته)
         function filterCallsByStatus(status, btn) {
+            currentCallStatusFilter = status || 'all';
             document.querySelectorAll('.call-filter-btn').forEach(b => {
-                b.className = 'call-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer transition-all';
+                b.className = 'call-filter-btn px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 cursor-pointer transition-all';
             });
             if (btn) {
                 if (status === 'active') {
-                    btn.className = 'call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-emerald-600 text-white shadow-xs cursor-pointer transition-all';
+                    btn.className = 'call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-emerald-600 text-white cursor-pointer transition-all';
                 } else if (status === 'upcoming') {
-                    btn.className = 'call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-amber-600 text-white shadow-xs cursor-pointer transition-all';
+                    btn.className = 'call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-amber-600 text-white cursor-pointer transition-all';
                 } else if (status === 'expired') {
-                    btn.className = 'call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-slate-600 text-white shadow-xs cursor-pointer transition-all';
+                    btn.className = 'call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-slate-600 text-white cursor-pointer transition-all';
                 } else {
-                    btn.className = 'call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-indigo-600 text-white shadow-xs cursor-pointer transition-all';
+                    btn.className = 'call-filter-btn px-2.5 py-1 rounded-lg font-bold bg-indigo-600 text-white cursor-pointer transition-all';
                 }
             }
-
-            document.querySelectorAll('.festival-call-item').forEach(card => {
-                const s = card.getAttribute('data-status');
-                if (status === 'all' || s === status) {
-                    card.style.display = 'block';
-                } else {
-                    card.style.display = 'none';
-                }
-            });
+            applyCallGridFilters();
         }
 
         // تنظیم بازه زمانی فراخوان با دکمه‌های آماده (به‌روزرسانی سلکت‌های سه‌گانه روز، ماه و سال)
@@ -9465,8 +11198,31 @@ foreach ($managers as $mRow) {
             updateCallDatesPreview();
         }
 
+        function setCallSingleDate(offsetDays) {
+            const now = new Date();
+            now.setDate(now.getDate() + parseInt(offsetDays, 10));
+            const j = gregorianToJalali(now.getFullYear(), now.getMonth() + 1, now.getDate());
+            const yStr = String(j.jy);
+            const mStr = (j.jm < 10 ? '0' : '') + j.jm;
+            const dStr = (j.jd < 10 ? '0' : '') + j.jd;
+
+            ['call_start', 'call_deadline'].forEach(p => {
+                const dayEl = document.getElementById(p + '_day');
+                const monthEl = document.getElementById(p + '_month');
+                const yearEl = document.getElementById(p + '_year');
+                if (dayEl) dayEl.value = dStr;
+                if (monthEl) monthEl.value = mStr;
+                if (yearEl) yearEl.value = yStr;
+            });
+            updateCallDatesPreview();
+        }
+
         // محاسبه هوشمند و زنده تاریخ‌ها، مدت زمان و وضعیت فراخوان بر اساس ۳ سلکت شروع و ۳ سلکت پایان
         function updateCallDatesPreview() {
+            const entryInp = document.getElementById('call-entry-type-input');
+            const entryType = entryInp ? entryInp.value : 'call';
+            const isSingleDate = (entryType === 'calendar' || entryType === 'achievement');
+
             const sDay = document.getElementById('call_start_day');
             const sMonth = document.getElementById('call_start_month');
             const sYear = document.getElementById('call_start_year');
@@ -9481,9 +11237,9 @@ foreach ($managers as $mRow) {
             const sm = parseInt(sMonth ? sMonth.value : 7) || 7;
             const sd = parseInt(sDay ? sDay.value : 25) || 25;
 
-            const dy = parseInt(dYear ? dYear.value : 1405) || 1405;
-            const dm = parseInt(dMonth ? dMonth.value : 8) || 8;
-            const dd = parseInt(dDay ? dDay.value : 10) || 10;
+            const dy = isSingleDate ? sy : (parseInt(dYear ? dYear.value : 1405) || 1405);
+            const dm = isSingleDate ? sm : (parseInt(dMonth ? dMonth.value : 8) || 8);
+            const dd = isSingleDate ? sd : (parseInt(dDay ? dDay.value : 10) || 10);
 
             const smStr = sm < 10 ? '0' + sm : '' + sm;
             const sdStr = sd < 10 ? '0' + sd : '' + sd;
@@ -9495,7 +11251,6 @@ foreach ($managers as $mRow) {
             const deadJalaliStr = `${dy}/${dmStr}/${ddStr}`;
             if (deadInp) deadInp.value = deadJalaliStr;
 
-            // تبدیل به تاریخ میلادی جهت مقایسه زمانی دقیق
             const gStart = jalaliToGregorian(sy, sm, sd);
             const dStart = new Date(gStart.gy, gStart.gm - 1, gStart.gd);
 
@@ -9505,7 +11260,6 @@ foreach ($managers as $mRow) {
             const today = new Date();
             today.setHours(0, 0, 0, 0);
 
-            // محاسبه تعداد روزهای کل دوره
             const diffTime = dDead.getTime() - dStart.getTime();
             const diffDays = Math.round(diffTime / (1000 * 3600 * 24));
 
@@ -9522,19 +11276,35 @@ foreach ($managers as $mRow) {
             const prevDuration = document.getElementById('preview-call-duration');
 
             if (prevBadge && prevDuration) {
-                if (dStart.getTime() > today.getTime()) {
-                    // فراخوان آینده
+                if (entryType === 'calendar') {
+                    if (dStart.getTime() === today.getTime()) {
+                        prevBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+                        prevBadge.textContent = '🟢 تاریخ امروز';
+                        prevDuration.textContent = 'نمایش فوری در لندینگ';
+                    } else if (dStart.getTime() > today.getTime()) {
+                        const daysToStart = Math.round((dStart.getTime() - today.getTime()) / (1000 * 3600 * 24));
+                        prevBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30';
+                        prevBadge.textContent = '🟡 تاریخ آینده';
+                        prevDuration.textContent = `در پنل مدیر (${daysToStart} روز تا نمایش در لندینگ)`;
+                    } else {
+                        prevBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700';
+                        prevBadge.textContent = '⚪ تاریخ گذشته';
+                        prevDuration.textContent = 'فقط در دیتابیس ذخیره می‌شود';
+                    }
+                } else if (entryType === 'achievement') {
+                    prevBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+                    prevBadge.textContent = '🏆 دستاورد ثبت‌شده';
+                    prevDuration.textContent = 'نمایش در بخش دستاوردهای لندینگ';
+                } else if (dStart.getTime() > today.getTime()) {
                     const daysToStart = Math.round((dStart.getTime() - today.getTime()) / (1000 * 3600 * 24));
                     prevBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30';
-                    prevBadge.textContent = '🟡 فراخوان آینده (پیش‌رو)';
+                    prevBadge.textContent = '🟡 شروع در آینده';
                     prevDuration.textContent = `شروع از ${daysToStart} روز دیگر (مدت ${diffDays >= 0 ? diffDays : 0} روز)`;
                 } else if (dDead.getTime() < today.getTime()) {
-                    // منقضی
-                    prevBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-slate-500/20 text-slate-400 border border-slate-600/30';
+                    prevBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700';
                     prevBadge.textContent = '⚪ منقضی‌شده';
                     prevDuration.textContent = 'مهلت به پایان رسیده است';
                 } else {
-                    // فعال
                     const daysLeft = Math.round((dDead.getTime() - today.getTime()) / (1000 * 3600 * 24));
                     prevBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
                     prevBadge.textContent = '🟢 هم‌اکنون فعال';
@@ -9604,23 +11374,40 @@ foreach ($managers as $mRow) {
             const text = document.getElementById('themeToggleText');
             if (icon) icon.textContent = isLight ? '🌙' : '☀️';
             if (text) text.textContent = isLight ? 'تم دارک' : 'تم لایت';
-            try { localStorage.setItem('portal_theme', newTheme); } catch(e) {}
-            fetch('?action_toggle_theme=1', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+            try { localStorage.setItem('portal_theme_v2', newTheme); } catch(e) {}
+            fetch(`?action_toggle_theme=1&theme=${encodeURIComponent(newTheme)}`, { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
         }
 
-        // الگوی آماده فراخوان جشنواره
-        function setCallPreset(title, cat, team, desc) {
-            document.getElementById('call-title-inp').value = title;
+        // الگوی آماده فراخوان / رویداد / تقویم / دستاورد
+        function setCallPreset(title, cat, team, desc, entryType, location, skill) {
+            const targetType = entryType || 'call';
+            const typeBtn = document.querySelector(`.call-entry-type-btn[data-entry="${targetType}"]`);
+            setCallEntryType(targetType, typeBtn);
+
+            const titleInp = document.getElementById('call-title-inp');
+            if (titleInp) titleInp.value = title || '';
+
             const sel = document.getElementById('call-category-select');
             if (sel) {
-                sel.value = cat;
-                toggleSportsTarget(cat);
+                sel.value = cat || 'general';
+                toggleSportsTarget(sel.value);
             }
-            const teamSel = document.querySelector('select[name="target_sports_team"]');
-            if (teamSel && team) teamSel.value = team;
-            const descArea = document.querySelector('textarea[name="call_description"]');
-            if (descArea) descArea.value = desc;
-            if (typeof updateCallDatesPreview === 'function') {
+
+            const teamSel = document.getElementById('call-target-team-select') || document.querySelector('select[name="target_sports_team"]');
+            if (teamSel) teamSel.value = team || '';
+
+            const locInp = document.getElementById('call-event-location-inp');
+            if (locInp) locInp.value = location || '';
+
+            const skillInp = document.getElementById('call-target-skill-inp');
+            if (skillInp) skillInp.value = skill || '';
+
+            const descArea = document.getElementById('call-description-inp') || document.querySelector('textarea[name="call_description"]');
+            if (descArea) descArea.value = desc || '';
+
+            if (targetType === 'calendar' || targetType === 'achievement') {
+                setCallSingleDate(0);
+            } else if (typeof updateCallDatesPreview === 'function') {
                 updateCallDatesPreview();
             }
         }
@@ -9628,7 +11415,9 @@ foreach ($managers as $mRow) {
         function toggleSidebarMobile() {
             const sb = document.getElementById('mainSidebar');
             if (sb) {
-                sb.classList.toggle('hidden');
+                const willOpen = sb.classList.contains('hidden');
+                sb.classList.toggle('hidden', !willOpen);
+                sb.classList.toggle('flex', willOpen);
             }
         }
 
@@ -9746,9 +11535,17 @@ foreach ($managers as $mRow) {
             // برچسب تاریخ فعلی
             const lbl = document.getElementById('gymCurrentSelectedDateLabel');
             if (lbl) {
-                lbl.innerHTML = date === 'all' 
-                    ? 'نمایش سانس‌های: <strong class="text-cyan-300">تمام ۷ روز آینده</strong>' 
-                    : `نمایش سانس‌های: <strong class="text-emerald-400">${date}</strong>`;
+                lbl.textContent = '';
+                lbl.appendChild(document.createTextNode('نمایش سانس‌های: '));
+                const st = document.createElement('strong');
+                if (date === 'all') {
+                    st.className = 'text-cyan-300';
+                    st.textContent = 'تمام روزهای فعال';
+                } else {
+                    st.className = 'text-emerald-400';
+                    st.textContent = date;
+                }
+                lbl.appendChild(st);
             }
 
             // فیلتر بخش‌های نمای کارتی (Grid)

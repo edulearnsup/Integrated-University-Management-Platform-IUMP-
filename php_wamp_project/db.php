@@ -12,6 +12,10 @@ $db_name = 'samad_db';
 $db_user = 'root';
 $db_pass = ''; // در ومپ سرور معمولاً پسورد خالی است
 
+if (function_exists('date_default_timezone_set')) {
+    @date_default_timezone_set('Asia/Tehran');
+}
+
 // ۱. اتصال اولیه به پایگاه‌داده (در صورت نبود دیتابیس، ساخت خودکار آن)
 try {
     $pdo = new PDO("mysql:host={$db_host};charset=utf8mb4", $db_user, $db_pass, [
@@ -21,6 +25,9 @@ try {
     ]);
     $pdo->exec("CREATE DATABASE IF NOT EXISTS `{$db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_persian_ci");
     $pdo->exec("USE `{$db_name}`");
+    try {
+        $pdo->exec("SET time_zone = '+03:30'");
+    } catch (Exception $tzEx) {}
 } catch (Exception $e) {
     // تلاش برای اتصال مستقیم در صورت محدودیت دسترسی به ساخت پایگاه‌داده
     try {
@@ -29,6 +36,9 @@ try {
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
             PDO::ATTR_EMULATE_PREPARES => false,
         ]);
+        try {
+            $pdo->exec("SET time_zone = '+03:30'");
+        } catch (Exception $tzEx) {}
     } catch (Exception $ex) {
         die("خطا در برقراری ارتباط با پایگاه‌داده MySQL: " . $ex->getMessage());
     }
@@ -165,17 +175,23 @@ try {
     ");
 } catch (Exception $ex) {}
 
-// جدول فراخوان‌های هدفمند جشنواره‌ها (festival_calls)
+// جدول فراخوان‌های هدفمند جشنواره‌ها و انتشار محتوای لندینگ (festival_calls)
 try {
     $pdo->exec("
         CREATE TABLE IF NOT EXISTS `festival_calls` (
             `id` INT AUTO_INCREMENT PRIMARY KEY,
+            `entry_type` ENUM('call', 'event', 'calendar', 'achievement') NOT NULL DEFAULT 'call',
             `title` VARCHAR(255) NOT NULL,
             `target_category` ENUM('all', 'sports', 'religious', 'robotics', 'cultural', 'technical', 'skillBased') NOT NULL DEFAULT 'all',
             `target_sports_team` VARCHAR(100) DEFAULT NULL,
+            `target_skill` VARCHAR(100) DEFAULT NULL,
+            `event_location` VARCHAR(180) DEFAULT NULL,
             `content` TEXT NOT NULL,
+            `start_date` VARCHAR(30) DEFAULT NULL,
             `deadline_date` VARCHAR(30) NOT NULL,
             `issued_by` VARCHAR(150) NOT NULL,
+            `is_pinned` TINYINT(1) NOT NULL DEFAULT 0,
+            `is_active` TINYINT(1) DEFAULT 1,
             `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci;
     ");
@@ -363,16 +379,26 @@ try {
     ");
 } catch (Exception $ex) {}
 
-// ستون‌های تاریخ شروع و دسته‌بندی در فراخوان‌ها (festival_calls)
+// ستون‌های تکمیلی فراخوان‌ها، رویدادها، تقویم آموزشی و دستاوردها (festival_calls)
 try {
-    $checkCallStart = $pdo->query("SHOW COLUMNS FROM `festival_calls` LIKE 'start_date'")->fetchAll();
-    if (empty($checkCallStart)) {
-        $pdo->exec("
-            ALTER TABLE `festival_calls`
-            ADD COLUMN `start_date` VARCHAR(30) DEFAULT NULL COMMENT 'تاریخ شروع فراخوان',
-            ADD COLUMN `target_skill` VARCHAR(100) DEFAULT NULL COMMENT 'مهارت یا تخصص هدف',
-            ADD COLUMN `is_active` TINYINT(1) DEFAULT 1 COMMENT 'وضعیت فعال بودن فراخوان'
-        ");
+    $existingCallCols = $pdo->query("SHOW COLUMNS FROM `festival_calls`")->fetchAll(PDO::FETCH_COLUMN);
+    if (!in_array('start_date', $existingCallCols, true)) {
+        $pdo->exec("ALTER TABLE `festival_calls` ADD COLUMN `start_date` VARCHAR(30) DEFAULT NULL COMMENT 'تاریخ شروع فراخوان'");
+    }
+    if (!in_array('target_skill', $existingCallCols, true)) {
+        $pdo->exec("ALTER TABLE `festival_calls` ADD COLUMN `target_skill` VARCHAR(100) DEFAULT NULL COMMENT 'مهارت یا حوزه تخصصی هدف'");
+    }
+    if (!in_array('is_active', $existingCallCols, true)) {
+        $pdo->exec("ALTER TABLE `festival_calls` ADD COLUMN `is_active` TINYINT(1) DEFAULT 1 COMMENT 'وضعیت فعال بودن'");
+    }
+    if (!in_array('entry_type', $existingCallCols, true)) {
+        $pdo->exec("ALTER TABLE `festival_calls` ADD COLUMN `entry_type` ENUM('call', 'event', 'calendar', 'achievement') NOT NULL DEFAULT 'call' COMMENT 'نوع کلی: فراخوان، رویداد، تقویم، دستاورد' AFTER `id`");
+    }
+    if (!in_array('is_pinned', $existingCallCols, true)) {
+        $pdo->exec("ALTER TABLE `festival_calls` ADD COLUMN `is_pinned` TINYINT(1) NOT NULL DEFAULT 0 COMMENT 'پین شده در صفحه اصلی' AFTER `issued_by`");
+    }
+    if (!in_array('event_location', $existingCallCols, true)) {
+        $pdo->exec("ALTER TABLE `festival_calls` ADD COLUMN `event_location` VARCHAR(180) DEFAULT NULL COMMENT 'ساعت و مکان برگزاری رویداد' AFTER `target_skill`");
     }
 } catch (Exception $ex) {}
 
@@ -459,6 +485,20 @@ try {
             `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci;
     ");
+
+    $chkGymService = $pdo->query("SELECT `id` FROM `welfare_services` WHERE `category` = 'gym' ORDER BY `id` ASC LIMIT 1")->fetchColumn();
+    if (!$chkGymService) {
+        $stmtSeedGym = $pdo->prepare("
+            INSERT INTO `welfare_services`
+                (`title`, `category`, `location`, `hourly_rate_rials`, `slot_duration_hours`, `capacity_per_slot`, `rules_guidelines`, `is_active`)
+            VALUES (?, 'gym', ?, 50000, 2, 20, ?, 1)
+        ");
+        $stmtSeedGym->execute([
+            'سالن بدنسازی و پرورش اندام پردیس',
+            'زیرزمین خوابگاه مرکزی صمد',
+            'همراه داشتن کفش ورزشی تمیز، حوله شخصی و کارت دانشجویی الزامی است.'
+        ]);
+    }
 } catch (Exception $ex) {}
 
 // ۲. جدول سانس‌ها و برنامه‌ریزی هفتگی/روزانه (welfare_service_slots)
@@ -525,6 +565,25 @@ try {
             $pdo->exec("ALTER TABLE `welfare_bookings` ADD COLUMN `amount_paid_rials` BIGINT NOT NULL DEFAULT 0 AFTER `duration_hours`");
         }
     } catch (Exception $ex) {}
+} catch (Exception $ex) {}
+
+// همگام‌سازی خودکار سانس‌ها و رزروهای بدون سرویس متصل به سرویس فعال سالن بدنسازی
+try {
+    $activeGymId = (int)$pdo->query("SELECT `id` FROM `welfare_services` WHERE `category` = 'gym' ORDER BY `id` ASC LIMIT 1")->fetchColumn();
+    if ($activeGymId > 0) {
+        $pdo->prepare("
+            UPDATE `welfare_service_slots` s
+            LEFT JOIN `welfare_services` w ON s.`service_id` = w.`id`
+            SET s.`service_id` = ?
+            WHERE w.`id` IS NULL
+        ")->execute([$activeGymId]);
+        $pdo->prepare("
+            UPDATE `welfare_bookings` b
+            LEFT JOIN `welfare_services` w ON b.`service_id` = w.`id`
+            SET b.`service_id` = ?
+            WHERE w.`id` IS NULL
+        ")->execute([$activeGymId]);
+    }
 } catch (Exception $ex) {}
 
 // =========================================================================
@@ -611,6 +670,7 @@ try {
         ['manager', 'dorm:attendance:manage', 'سرشماری شبانه، چاپ و خروجی اکسل', 1],
         ['manager', 'dorm:supervisors:manage', 'مدیریت سرپرستان، شیفت‌ها و کاربران مدیر', 1],
         ['manager', 'dorm:festivals:manage', 'جشنواره‌ها، داوطلبان و صدور فراخوان', 1],
+        ['manager', 'dorm:academic_terms:manage', 'مدیریت فصول تحصیلی، ترم‌ها و دروس کاردانی/کارشناسی', 1],
         ['manager', 'dorm:skills:view', 'مشاهده بانک مهارت‌ها و استعدادیابی', 1],
         ['manager', 'welfare:manage', 'مدیریت خدمات رفاهی و سانس‌های ورزشی', 1],
         ['manager', 'auth:tokens:manage', 'مدیریت توکن‌های JWT، ابطال نشست و ماتریس دسترسی', 1],
@@ -942,14 +1002,82 @@ try {
     ");
 } catch (Exception $ex) {}
 
+// =========================================================================
+// ۷. جداول مدیریت فصول تحصیلی، ترم‌ها و دروس کاردانی / کارشناسی
+// =========================================================================
+try {
+    $jwtExecDdl("
+        CREATE TABLE IF NOT EXISTS `academic_terms` (
+            `id` INT AUTO_INCREMENT PRIMARY KEY,
+            `term_code` VARCHAR(50) NOT NULL UNIQUE COMMENT 'کد اختصاصی ترم تحصیلی',
+            `academic_year` VARCHAR(30) NOT NULL COMMENT 'سال تحصیلی مثل 1404-1405',
+            `season` ENUM('مهر', 'بهمن') NOT NULL COMMENT 'فصل شروع ترم (مهر یا بهمن)',
+            `title` VARCHAR(150) NOT NULL COMMENT 'عنوان نمایشی ترم',
+            `is_active` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '1: فعال برای ثبت‌نام | 0: غیرفعال',
+            `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX `idx_term_active` (`is_active`)
+        )
+    ");
+    $jwtExecDdl("
+        CREATE TABLE IF NOT EXISTS `academic_term_courses` (
+            `id` INT AUTO_INCREMENT PRIMARY KEY,
+            `term_id` INT NOT NULL,
+            `degree_level` ENUM('کاردانی', 'کارشناسی') NOT NULL COMMENT 'مقطع تحصیلی درس',
+            `course_name` VARCHAR(180) NOT NULL COMMENT 'نام درس',
+            `course_code` VARCHAR(50) DEFAULT NULL COMMENT 'کد درس',
+            `unit_count` INT NOT NULL DEFAULT 3 COMMENT 'تعداد واحد',
+            `field_of_study` VARCHAR(150) DEFAULT NULL COMMENT 'رشته مرتبط یا عمومی',
+            `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX `idx_term_courses_term` (`term_id`),
+            INDEX `idx_term_courses_degree` (`term_id`, `degree_level`)
+        )
+    ");
+
+    $existingStdTermCols = $pdo->query("SHOW COLUMNS FROM `students`")->fetchAll(PDO::FETCH_COLUMN);
+    $stdTermDefs = [
+        'academic_term_id'    => "INT DEFAULT NULL COMMENT 'شناسه ترم انتخابی ثبت‌نام'",
+        'academic_term_code'  => "VARCHAR(50) DEFAULT NULL COMMENT 'کد ترم انتخابی ثبت‌نام'",
+        'academic_term_title' => "VARCHAR(150) DEFAULT NULL COMMENT 'عنوان ترم انتخابی ثبت‌نام'",
+        'degree_level'        => "VARCHAR(30) DEFAULT NULL COMMENT 'مقطع تحصیلی (کاردانی یا کارشناسی)'",
+    ];
+    foreach ($stdTermDefs as $colName => $colDef) {
+        if (!in_array($colName, $existingStdTermCols, true)) {
+            $pdo->exec("ALTER TABLE `students` ADD COLUMN `{$colName}` {$colDef}");
+        }
+    }
+
+    // مقداردهی اولیه ترم‌های ۱۴۰۴-۱۴۰۵ فقط در اولین اجرا (اگر مدیر حذف کند دیگر بازنمی‌گردد)
+    $termSeedFlag = $pdo->query("SELECT `setting_value` FROM `auth_settings` WHERE `setting_key` = 'academic_terms_seeded' LIMIT 1")->fetchColumn();
+    if (!$termSeedFlag) {
+        $existingTermsCnt = (int)$pdo->query("SELECT COUNT(*) FROM `academic_terms`")->fetchColumn();
+        if ($existingTermsCnt === 0) {
+            $stmtSeedTerm = $pdo->prepare("
+                INSERT IGNORE INTO `academic_terms` (`term_code`, `academic_year`, `season`, `title`, `is_active`)
+                VALUES (?, ?, ?, ?, 1)
+            ");
+            $stmtSeedTerm->execute(['4041', '1404-1405', 'مهر', 'ترم مهر 1404-1405']);
+            $stmtSeedTerm->execute(['4042', '1404-1405', 'بهمن', 'ترم بهمن 1404-1405']);
+        }
+        $pdo->prepare("INSERT IGNORE INTO `auth_settings` (`setting_key`, `setting_value`) VALUES ('academic_terms_seeded', '1')")->execute();
+    }
+} catch (Exception $ex) {}
+
 // مدیریت سراسری تم تاریک / روشن (Dark / Light Theme) در سشن و کوکی
 if (session_status() === PHP_SESSION_NONE) {
     @session_start();
 }
 if (isset($_GET['action_toggle_theme']) || isset($_POST['action_toggle_theme'])) {
-    $newTheme = (($_SESSION['theme'] ?? 'dark') === 'dark') ? 'light' : 'dark';
-    $_SESSION['theme'] = $newTheme;
-    @setcookie('portal_theme', $newTheme, time() + (86400 * 365), '/');
+    $requestedTheme = $_REQUEST['theme'] ?? '';
+    if (in_array($requestedTheme, ['light', 'dark'], true)) {
+        $newTheme = $requestedTheme;
+    } else {
+        $newTheme = (($_SESSION['theme_v2'] ?? 'light') === 'light') ? 'dark' : 'light';
+    }
+    $_SESSION['theme_v2'] = $newTheme;
+    @setcookie('portal_theme_v2', $newTheme, time() + (86400 * 365), '/');
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        @session_write_close();
+    }
     if (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) || (isset($_SERVER['HTTP_ACCEPT']) && (strpos($_SERVER['HTTP_ACCEPT'], 'application/json') !== false))) {
         header('Content-Type: application/json; charset=utf-8');
         echo json_encode(['success' => true, 'theme' => $newTheme]);
@@ -959,10 +1087,10 @@ if (isset($_GET['action_toggle_theme']) || isset($_POST['action_toggle_theme']))
     header('Location: ' . $referer);
     exit;
 }
-if (!isset($_SESSION['theme']) && isset($_COOKIE['portal_theme'])) {
-    $_SESSION['theme'] = $_COOKIE['portal_theme'];
+if (!isset($_SESSION['theme_v2']) && isset($_COOKIE['portal_theme_v2']) && in_array($_COOKIE['portal_theme_v2'], ['light', 'dark'], true)) {
+    $_SESSION['theme_v2'] = $_COOKIE['portal_theme_v2'];
 }
-$currentTheme = $_SESSION['theme'] ?? 'dark';
+$currentTheme = (($_SESSION['theme_v2'] ?? 'light') === 'dark') ? 'dark' : 'light';
 
 // تابع کمکی تبدیل ارقام فارسی و عربی به انگلیسی
 if (!function_exists('toEnglishDigits')) {
